@@ -97,6 +97,9 @@ main{max-width:1100px;margin:0 auto;padding:24px 38px 120px}
 .menu button:hover{background:var(--hover)}
 .menu .sep{height:1px;background:var(--card-line);margin:4px}
 .menu .lbl{font-size:12px;color:var(--sub);padding:4px 12px}
+#pickTab{position:fixed;inset:0;z-index:85;background:rgba(40,30,15,.45);display:flex;align-items:center;justify-content:center;padding:16px}
+#pickTab .menu{position:static;width:min(420px,100%);max-height:80vh;font-size:16px}
+#pickTab .menu button{padding:12px 14px}
 #toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:80;background:#3b342c;color:#fbf7ee;padding:9px 16px;display:none;align-items:center;gap:12px;box-shadow:0 6px 20px rgba(0,0,0,.25);max-width:92vw;font-size:14px}
 #toast.on{display:flex}
 #toast button{background:none;border-color:#8c806d;color:#fbf7ee}
@@ -415,7 +418,7 @@ function render(){ renderTabs(); renderCards(); if(search.on) search.run(false);
 function renderTabs(){
   if(tabsEl.querySelector("input")) return; // 이름 바꾸는 중
   const sl = tabsEl.scrollLeft;
-  tabsEl.replaceChildren(...data.tabs.map(t => el("div", {class: "tab" + (t.id === curTab().id ? " active" : ""), "data-id": t.id, title: t.name + "\n(두 번 눌러 이름 바꾸기, 끌어서 순서 바꾸기)", role: "tab"},
+  tabsEl.replaceChildren(...data.tabs.map(t => el("div", {class: "tab" + (t.id === curTab().id ? " active" : ""), "data-id": t.id, title: t.name + "\n(고른 탭을 한 번 더 누르면 이름 바꾸기, 끌어서 순서 바꾸기)", role: "tab"},
     el("span", {class: "name"}, t.name),
     el("button", {class: "x", title: "탭 닫기", onclick: e => { e.stopPropagation(); delTab(t.id); }}, "×"))));
   tabsEl.scrollLeft = sl;
@@ -743,6 +746,7 @@ function addTab(){
 function delTab(id){
   if(data.tabs.length <= 1) return toast("탭이 최소 1개는 있어야 해요");
   const t = tabOf(id), i = data.tabs.indexOf(t), trashId = uid();
+  if(!confirm(`'${t.name}' 탭을 지울까요?` + (t.cards.length ? `\n안에 있는 칸 ${t.cards.length}개도 함께 휴지통으로 가요.` : ""))) return;
   data.tabs.splice(i, 1);
   data.trash.unshift({id: trashId, kind: "tab", tab: t, index: i, at: Date.now()});
   op({op: "tab_del", id, trashId});
@@ -766,8 +770,10 @@ function renameTab(id){
   tabEl.querySelector(".name").replaceWith(inp);
   inp.focus(); inp.select();
 }
-tabsEl.addEventListener("click", e => { const t = e.target.closest(".tab"); if(t && !e.target.closest("input")) selectTab(t.dataset.id); });
-tabsEl.addEventListener("dblclick", e => { const t = e.target.closest(".tab"); if(t && !e.target.closest(".x")) renameTab(t.dataset.id); });
+tabsEl.addEventListener("click", e => {
+  const t = e.target.closest(".tab"); if(!t || e.target.closest("input")) return;
+  if(t.dataset.id === curTab().id) renameTab(t.dataset.id); else selectTab(t.dataset.id);
+});
 tabsEl.addEventListener("wheel", e => { // 마우스 휠을 굴리면 탭 줄이 좌우로 움직인다
   if(Math.abs(e.deltaY) > Math.abs(e.deltaX)){ tabsEl.scrollLeft += e.deltaY; e.preventDefault(); }
 }, {passive: false});
@@ -1055,12 +1061,30 @@ if(!IS_PC){
   navigator.serviceWorker?.register("sw.js").catch(() => {});
 }
 // 공유 메뉴로 받은 글·사진(sw.js 가 잠깐 보관)을 새 칸으로 넣는다. 사진을 다 올린 뒤에야 보관한 것을 지운다
+function chooseTab(title){
+  return new Promise(done => {
+    const box = el("div", {id: "pickTab"}), menu = el("div", {class: "menu"});
+    const end = id => { box.remove(); done(id); };
+    menu.append(el("div", {class: "lbl"}, title),
+      ...data.tabs.map(t => el("button", {onclick: () => end(t.id)}, t.name + (t.id === curTab().id ? "  (지금 탭)" : ""))),
+      el("div", {class: "sep"}),
+      el("button", {onclick: () => {
+        const t = {id: uid(), name: "작업 " + (data.tabs.length + 1), cards: []};
+        data.tabs.push(t); op({op: "tab_put", tab: {id: t.id, name: t.name}, index: data.tabs.length - 1});
+        end(t.id);
+      }}, "+ 새 탭에 넣기"));
+    box.addEventListener("click", e => { if(e.target === box) end(curTab().id); });
+    box.append(menu); document.body.append(box);
+  });
+}
 async function takeShared(){
   if(location.search) history.replaceState(null, "", location.pathname);
   if(!window.caches) return;
   const c = await caches.open("pb-share");
-  for(const req of await c.keys()){
-    if(!req.url.includes("/share-item/")) continue;
+  const reqs = (await c.keys()).filter(r => r.url.includes("/share-item/"));
+  if(!reqs.length) return;
+  selectTab(data.tabs.length > 1 ? await chooseTab("어느 탭에 넣을까요?") : curTab().id);
+  for(const req of reqs){
     try{
       const it = await (await c.match(req)).json();
       const parts = [it.title, it.text];
