@@ -47,6 +47,7 @@ input,textarea{font:inherit;color:inherit}
 .tab .x:hover{color:var(--red)}
 .tab input{width:260px;border:1px solid var(--red);padding:0 4px;background:#fff}
 #addTab{flex:none;align-self:flex-start;padding:8px 12px}
+.tabnav{flex:none;align-self:flex-start;padding:8px 7px;font-size:13px;color:var(--sub)}
 
 #searchbar{display:none;max-width:1100px;margin:0 auto;padding:6px 38px 8px;gap:6px;align-items:center;flex-wrap:wrap}
 #searchbar.on{display:flex}
@@ -105,7 +106,12 @@ main{max-width:1100px;margin:0 auto;padding:24px 38px 120px}
 #toast button{background:none;border-color:#8c806d;color:#fbf7ee}
 #viewer{position:fixed;inset:0;z-index:90;background:rgba(20,16,10,.88);display:none;align-items:center;justify-content:center;cursor:zoom-out}
 #viewer.on{display:flex}
-#viewer img{max-width:96vw;max-height:94vh}
+#viewer img{max-width:96vw;max-height:94vh;user-select:none}
+#viewer .vnav{position:absolute;top:50%;transform:translateY(-50%);width:64px;height:110px;font-size:46px;line-height:1;border:none;background:rgba(0,0,0,.35);color:#fff;cursor:pointer}
+#viewer .vnav:hover{background:rgba(0,0,0,.6)}
+#vprev{left:10px}#vnext{right:10px}
+#vcount{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);color:#fff;font-size:14px;background:rgba(0,0,0,.4);padding:2px 10px}
+#hitmark{position:absolute;z-index:15;pointer-events:none;background:rgba(255,200,40,.45);outline:2px solid #e0a400}
 #drop{position:fixed;inset:0;z-index:70;border:4px dashed var(--red);background:rgba(243,233,213,.6);display:none;pointer-events:none;align-items:center;justify-content:center;font-size:20px;color:var(--red)}
 #drop.on{display:flex}
 
@@ -154,11 +160,13 @@ dialog::backdrop{background:rgba(40,30,10,.35)}
 </div>
 <div id="head">
   <div class="tabrow">
+    <button class="tabnav" id="tabBack" title="이전 탭으로 (마우스 뒤로 버튼, Alt+왼쪽)">◀</button>
+    <button class="tabnav" id="tabFwd" title="다음 탭으로 (마우스 앞으로 버튼, Alt+오른쪽)">▶</button>
     <div id="tabs" role="tablist" aria-label="탭"></div>
     <button id="addTab" title="새 탭">+</button>
   </div>
   <div id="searchbar">
-    <input id="q" placeholder="모든 탭에서 찾기" autocomplete="off">
+    <input id="q" placeholder="이 탭에서 찾기" autocomplete="off">
     <span id="qcount"></span>
     <button id="qprev">이전</button><button id="qnext">다음</button><button id="qclose">닫기</button>
     <div id="qsnip"></div>
@@ -172,7 +180,7 @@ dialog::backdrop{background:rgba(40,30,10,.35)}
 <input type="file" id="filePick" accept="image/*" multiple hidden>
 <input type="file" id="anyPick" multiple hidden>
 <div id="toast"><span id="toastMsg"></span><button id="toastBtn" hidden></button></div>
-<div id="viewer"><img alt=""></div>
+<div id="viewer"><img alt=""><button class="vnav" id="vprev" title="이전 이미지 (왼쪽 화살표)">‹</button><button class="vnav" id="vnext" title="다음 이미지 (오른쪽 화살표)">›</button><span id="vcount"></span></div>
 <div id="drop">여기에 놓으면 새 칸에 들어가요</div>
 <div id="setup">
   <h1>프롬프트 보드</h1>
@@ -265,6 +273,16 @@ const local = {
   },
   send(ops){ return this.req("/api/ops", ops); },
   async upload(blob){ return (await this.req("/api/image", blob, blob.type)).name; },
+  async uploadFile(f){ return (await this.req("/api/file?name=" + encodeURIComponent(f.name || ""), f, "application/octet-stream")).name; },
+  async uploadAll(files, onStep){
+    const out = [];
+    for(const f of files){
+      try{ out.push(isImg(f) ? {img: await this.upload(await normalize(f))} : {file: await this.uploadFile(f)}); }
+      catch(e){ out.push({error: `${f.name}: ${e.message}`}); }
+      onStep?.();
+    }
+    return out;
+  },
   imgSrc(name){ return "/img/" + name; },
   async next(){ // 바뀐 내용이 생길 때까지 기다린다
     const j = await this.req("/api/data?since=" + rev);
@@ -321,6 +339,50 @@ const cloud = {
     this.imgCache.set(name, URL.createObjectURL(blob));
     return "img:" + name;
   },
+  async ghJson(method, path, body){
+    const r = await this.gh(method, path, {body});
+    if(!r.ok) throw new Error(`저장소에 올리지 못했어요 (${r.status})`);
+    return r.json();
+  },
+  // 여러 개를 한 번에 올린다: 내용은 동시에 보내고, 저장소 기록(commit)은 한 번만 만든다.
+  // 결과는 고른 순서 그대로 [{img}|{file}|{error}]
+  async uploadAll(files, onStep){
+    const out = [], items = new Map();
+    await pool(files, 3, async (f, i) => {
+      try{
+        if(isImg(f)){
+          const b = await normalize(f), buf = new Uint8Array(await b.arrayBuffer());
+          const name = await hashOf(buf) + "." + (IMG_EXT[b.type] || "jpg");
+          items.set("images/" + name, buf); this.imgCache.set(name, URL.createObjectURL(b));
+          out[i] = {img: "img:" + name};
+        } else {
+          if(f.size > MAX_FILE) throw new Error(`${Math.round(MAX_FILE / 1048576)}MB 보다 큰 파일은 올릴 수 없어요`);
+          const buf = new Uint8Array(await f.arrayBuffer()), h = await hashOf(buf);
+          items.set("files/" + h, buf);
+          out[i] = {file: h + "/" + safeName(f.name)};
+        }
+      }catch(e){ out[i] = {error: `${f.name}: ${e.message}`}; }
+    });
+    if(!items.size) return out;
+    const list = [...items];
+    const shas = await pool(list, 4, async ([, buf]) => {
+      const j = await this.ghJson("POST", "/git/blobs", {content: bytesToB64(buf), encoding: "base64"});
+      onStep?.(); return j.sha;
+    });
+    this.branch ||= (await this.ghJson("GET", "")).default_branch;
+    for(let n = 0; n < 6; n++){ // 그 사이 다른 기기가 저장했으면 그 위에 다시 얹는다
+      const ref = await this.ghJson("GET", "/git/ref/heads/" + this.branch);
+      const base = await this.ghJson("GET", "/git/commits/" + ref.object.sha);
+      const tree = await this.ghJson("POST", "/git/trees", {base_tree: base.tree.sha,
+        tree: list.map(([path], i) => ({path, mode: "100644", type: "blob", sha: shas[i]}))});
+      const cm = await this.ghJson("POST", "/git/commits", {message: "upload", tree: tree.sha, parents: [ref.object.sha]});
+      const r = await this.gh("PATCH", "/git/refs/heads/" + this.branch, {body: {sha: cm.sha}});
+      if(r.ok) return out;
+      if(r.status !== 422 && r.status !== 409) throw new Error(`저장소에 올리지 못했어요 (${r.status})`);
+      await sleep(500 * (n + 1));
+    }
+    throw new Error("저장소가 바빠서 올리지 못했어요. 다시 해 주세요");
+  },
   // 사진이 아닌 파일: 저장소 files/<해시> 에 올린다. PC 프로그램이 받아서 원래 이름으로 저장한다
   async uploadFile(f){
     if(f.size > MAX_FILE) throw new Error(`${f.name}: ${Math.round(MAX_FILE / 1048576)}MB 보다 큰 파일은 올릴 수 없어요`);
@@ -344,6 +406,15 @@ const cloud = {
     }
   },
 };
+const IMG_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/bmp": "bmp"};
+const isImg = f => f.type.startsWith("image/") || IMG_RE.test(f.name || "");
+async function hashOf(buf){ return [...new Uint8Array(await crypto.subtle.digest("SHA-256", buf))].map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32); }
+// 목록을 n 개씩 동시에 처리하고, 결과는 원래 순서대로 돌려준다
+async function pool(list, n, fn){
+  const res = []; let k = 0;
+  await Promise.all(Array.from({length: Math.min(n, list.length)}, async () => { while(k < list.length){ const i = k++; res[i] = await fn(list[i], i); } }));
+  return res;
+}
 const MAX_FILE = 30 * 1048576; // 저장소가 한 번에 받는 한도(시험해 보니 35MB 는 되고 48MB 는 안 됨)보다 여유 있게
 const safeName = n => (n || "파일").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").slice(0, 150) || "파일";
 function b64ToText(b64){ const bin = atob(b64.replace(/\s/g, "")); return new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0))); }
@@ -481,7 +552,7 @@ function updateCard(e, c, i){
   const fz = e.querySelector(".filezone"), fkey = (c.files || []).join("|");
   if(fz.dataset.k !== fkey){
     fz.dataset.k = fkey;
-    fz.replaceChildren(...(c.files || []).map(f => el("div", {class: "fchip", title: IS_PC ? "복사하면 이 파일도 같이 들어가요" : "PC 프로그램이 받아 두고, PC 에서 복사할 때 같이 들어가요"},
+    fz.replaceChildren(...(c.files || []).map(f => el("div", {class: "fchip", title: IS_PC ? "복사하면 이 파일도 같이 들어가요" : "PC 에서 [복사]할 때 같이 들어가요"},
       el("span", {}, "파일: " + f.slice(33)),
       el("button", {title: "파일 빼기", onclick: () => removeFile(e.dataset.id, f)}, "×"))));
   }
@@ -491,15 +562,15 @@ function updateCard(e, c, i){
     e.dataset.imgs = key;
     e.querySelector(".imgzone").replaceChildren(...(c.images || []).map(im => {
       const name = im.replace(/^img:/, "");
-      const img = el("img", {loading: "lazy", alt: "", onclick: () => view(img.src)});
+      const img = el("img", {loading: "lazy", alt: "", onclick: () => { const all = [...e.querySelectorAll(".imgzone img")]; view(all.map(x => x.src), all.indexOf(img)); }});
       img.src = store.imgSrc(name, img);
       return el("div", {class: "im"}, img,
         IS_PC ? el("button", {class: "ib cp", title: "이 이미지만 복사", onclick: ev => copyImage(img.src, ev.currentTarget)}, "복사") : null,
         el("button", {class: "ib del", title: "이미지 빼기", onclick: () => removeImage(e.dataset.id, im)}, "×"));
     }),
     el("span", {class: "hint pc-only"}, "이미지·파일·폴더를 여기에 끌어다 놓거나, 이 칸을 누른 뒤 Ctrl+V"),
-    el("button", {onclick: () => pickImages(e.dataset.id)}, IS_PC ? "파일에서 넣기" : "+ 사진 넣기"),
-    IS_PC ? null : el("button", {onclick: () => pickFiles(e.dataset.id)}, "+ 파일 넣기"));
+    ...(IS_PC ? [el("button", {onclick: () => pickFiles(e.dataset.id)}, "파일에서 넣기")]
+      : [el("button", {onclick: () => pickImages(e.dataset.id)}, "+ 사진 넣기"), el("button", {onclick: () => pickFiles(e.dataset.id)}, "+ 파일 넣기")]));
   }
 }
 function shown(c, key){
@@ -569,7 +640,7 @@ function cardText(c){
 async function copyCard(id, btn){
   const [, , c] = findCard(id); if(!c) return;
   const text = cardText(c), n = (c.images || []).length;
-  if(!text.trim() && !n) return toast("복사할 내용이 없어요");
+  if(!text.trim() && !n && !(c.files || []).length && !(c.paths || []).length) return toast("복사할 내용이 없어요");
   try{
     if(IS_PC){
       const r = await local.req("/api/copy", {text, images: c.images, paths: c.paths, files: c.files});
@@ -615,22 +686,29 @@ async function normalize(f){
   return new Promise(r => cv.toBlob(r, "image/jpeg", .9));
 }
 const IMG_RE = /\.(heic|heif|png|jpe?g|gif|webp|bmp)$/i;
-async function addImages(cardId, files){
-  files = [...files].filter(f => f.type.startsWith("image/") || IMG_RE.test(f.name));
+function addImages(cardId, files){
+  files = [...files].filter(isImg);
   if(!files.length) return toast("이미지 파일만 넣을 수 있어요");
-  if(!cardId || !findCard(cardId)[2]) cardId = addCard({images: [], showImages: true});
-  toast(`이미지 ${files.length}장 올리는 중`);
-  let done = 0;
-  for(const f of files){
-    try{
-      const name = await store.upload(await normalize(f));
-      const [, , c] = findCard(cardId); if(!c) break;
-      if(!c.images.includes(name)) edit(cardId, {images: [...c.images, name], showImages: true}, 0);
-      done++;
-      renderCards();
-    }catch(e){ toast("이미지를 올리지 못했어요: " + e.message); }
+  return addMedia(cardId, files);
+}
+// 이미지와 파일을 고른 순서 그대로 칸에 넣는다
+async function addMedia(cardId, files){
+  files = [...files]; if(!files.length) return 0;
+  const total = files.length; let n = 0;
+  toast(`${total}개 올리는 중`);
+  let res;
+  try{ res = await store.uploadAll(files, () => toast(`올리는 중 ${++n}/${total}`)); }
+  catch(e){ toast(e.message); return 0; }
+  const images = res.filter(r => r.img).map(r => r.img), fls = res.filter(r => r.file).map(r => r.file), bad = res.filter(r => r.error);
+  if(images.length || fls.length){
+    if(!cardId || !findCard(cardId)[2]) cardId = addCard({showImages: images.length > 0});
+    const [, , c] = findCard(cardId);
+    edit(cardId, {images: [...new Set([...(c.images || []), ...images])], files: [...new Set([...(c.files || []), ...fls])],
+      ...(images.length ? {showImages: true} : {})}, 0);
+    renderCards();
   }
-  if(done) toast(`이미지 ${done}장을 넣었어요`);
+  const done = images.length + fls.length;
+  toast((done ? `${done}개를 넣었어요` : "넣지 못했어요") + (bad.length ? ` (${bad.length}개 실패: ${bad[0].error})` : ""));
   return done;
 }
 function removeImage(cardId, im){
@@ -639,24 +717,6 @@ function removeImage(cardId, im){
   edit(cardId, {images: c.images.filter(x => x !== im)}, 0);
   renderCards();
   toast("이미지를 뺐어요", "되돌리기", () => { edit(cardId, {images: before}, 0); renderCards(); });
-}
-// 폰: 사진이 아닌 파일은 files 에 넣는다 (PC 는 경로로 넣는다)
-async function addFiles(cardId, files){
-  files = [...files]; if(!files.length) return 0;
-  toast(`파일 ${files.length}개 올리는 중`);
-  let done = 0;
-  for(const f of files){
-    try{
-      const name = await store.uploadFile(f);
-      if(!cardId || !findCard(cardId)[2]) cardId = addCard();
-      const [, , c] = findCard(cardId);
-      if(!(c.files || []).includes(name)) edit(cardId, {files: [...(c.files || []), name]}, 0);
-      done++;
-      renderCards();
-    }catch(e){ toast(e.message); }
-  }
-  if(done) toast(`파일 ${done}개를 넣었어요. PC 에서 [복사]하면 같이 복사돼요`);
-  return done;
 }
 function removeFile(cardId, f){
   const [, , c] = findCard(cardId); if(!c) return;
@@ -668,15 +728,30 @@ function removeFile(cardId, f){
 function pickFiles(cardId){ pickTarget = cardId; $("#anyPick").click(); }
 $("#anyPick").addEventListener("change", e => {
   const fs = [...e.target.files]; e.target.value = "";
-  const imgs = fs.filter(f => f.type.startsWith("image/") || IMG_RE.test(f.name));
-  if(imgs.length) addImages(pickTarget, imgs);
-  addFiles(pickTarget, fs.filter(f => !imgs.includes(f)));
+  addMedia(pickTarget, fs);
 });
 let pickTarget = null;
 function pickImages(cardId){ pickTarget = cardId; $("#filePick").click(); }
 $("#filePick").addEventListener("change", e => { addImages(pickTarget, e.target.files); e.target.value = ""; });
-function view(src){ $("#viewer img").src = src; $("#viewer").classList.add("on"); }
-$("#viewer").onclick = () => $("#viewer").classList.remove("on");
+const viewer = {list: [], i: 0, x: null, moved: false};
+function view(list, i = 0){ viewer.list = list; viewer.i = Math.max(0, i); showView(); $("#viewer").classList.add("on"); }
+function showView(){
+  const n = viewer.list.length;
+  $("#viewer img").src = viewer.list[viewer.i];
+  $("#vprev").hidden = $("#vnext").hidden = n < 2;
+  $("#vcount").textContent = n > 1 ? `${viewer.i + 1} / ${n}` : "";
+}
+function stepView(d){ const n = viewer.list.length; if(n > 1){ viewer.i = (viewer.i + d + n) % n; showView(); } }
+$("#vprev").onclick = e => { e.stopPropagation(); stepView(-1); };
+$("#vnext").onclick = e => { e.stopPropagation(); stepView(1); };
+$("#viewer").onclick = () => { if(!viewer.moved) $("#viewer").classList.remove("on"); viewer.moved = false; };
+// 손가락으로 옆으로 밀어도 넘어간다
+$("#viewer").addEventListener("pointerdown", e => { viewer.x = e.clientX; viewer.moved = false; });
+$("#viewer").addEventListener("pointerup", e => {
+  if(viewer.x == null) return;
+  const dx = e.clientX - viewer.x; viewer.x = null;
+  if(Math.abs(dx) > 50){ viewer.moved = true; stepView(dx < 0 ? 1 : -1); }
+});
 
 // ---------- 파일·폴더 경로 ----------
 function addPaths(cardId, list){
@@ -684,7 +759,7 @@ function addPaths(cardId, list){
   const [, , c] = findCard(cardId);
   edit(cardId, {paths: [...new Set([...(c.paths || []).filter(Boolean), ...list])], showPaths: true}, 0);
   renderCards();
-  toast(`경로 ${list.length}개를 넣었어요. [복사]하면 파일도 같이 복사돼요`);
+  toast(`폴더 경로 ${list.length}개를 넣었어요`);
   return cardId;
 }
 // 끌어다 놓은 것: 이미지는 이미지로, 다른 파일과 폴더는 경로로 넣는다
@@ -694,18 +769,16 @@ async function dropInto(cardId, dt){
     const en = i.webkitGetAsEntry?.(), f = i.getAsFile();
     return {f, name: en?.name || f?.name || "", dir: !!en?.isDirectory};
   });
-  const isImg = x => !x.dir && x.f && (x.f.type.startsWith("image/") || IMG_RE.test(x.name));
-  const imgs = ents.filter(isImg).map(x => x.f), rest = ents.filter(x => !isImg(x));
-  if(rest.length && !IS_PC) addFiles(cardId, rest.filter(x => !x.dir && x.f).map(x => x.f));
-  else if(rest.length){
+  const dirs = ents.filter(x => x.dir), fs = ents.filter(x => !x.dir && x.f).map(x => x.f);
+  if(dirs.length && IS_PC){ // 폴더는 통째로 넣을 수 없어서 경로로 넣는다
     try{
-      const r = await local.req("/api/locate", {items: rest.map(x => ({name: x.name, size: x.f?.size, mtime: x.f?.lastModified, dir: x.dir}))});
-      const found = r.paths.filter(Boolean), miss = rest.length - found.length;
+      const r = await local.req("/api/locate", {items: dirs.map(x => ({name: x.name, dir: true}))});
+      const found = r.paths.filter(Boolean), miss = dirs.length - found.length;
       if(found.length) cardId = addPaths(cardId, found);
-      if(miss) toast(`${miss}개는 경로를 찾지 못했어요. 탐색기에서 복사(Ctrl+C)한 뒤 칸을 누르고 Ctrl+V 해 주세요`);
-    }catch(e){ toast("경로를 찾지 못했어요: " + e.message); }
+      if(miss) toast(`폴더 ${miss}개는 경로를 찾지 못했어요. 탐색기에서 복사(Ctrl+C)한 뒤 칸을 누르고 Ctrl+V 해 주세요`);
+    }catch(e){ toast("폴더 경로를 찾지 못했어요: " + e.message); }
   }
-  if(imgs.length) addImages(cardId, imgs);
+  if(fs.length) addMedia(cardId, fs);
 }
 document.addEventListener("paste", async e => {
   const cd = e.clipboardData; if(!cd) return;
@@ -718,7 +791,16 @@ document.addEventListener("paste", async e => {
   if(askPc){
     const ps = (await local.req("/api/clippaths", {}).catch(() => ({paths: []}))).paths || [];
     const other = ps.filter(p => !IMG_RE.test(p));
-    if(other.length) id = addPaths(id, other);
+    if(other.length){
+      const r = await local.req("/api/attach", {paths: other}).catch(e => (toast(e.message), {files: [], dirs: []}));
+      if(r.dirs.length) id = addPaths(id, r.dirs);
+      if(r.files.length){
+        if(!id || !findCard(id)[2]) id = addCard();
+        const [, , c] = findCard(id);
+        edit(id, {files: [...new Set([...(c.files || []), ...r.files])]}, 0); renderCards();
+        toast(`파일 ${r.files.length}개를 넣었어요. [복사]하면 같이 복사돼요`);
+      }
+    }
   }
   if(imgs.length) addImages(id, imgs);
 });
@@ -730,7 +812,12 @@ document.addEventListener("dragover", e => { if(hasFiles(e)) e.preventDefault();
 document.addEventListener("drop", e => { if(!hasFiles(e)) return; e.preventDefault(); dropDepth = 0; $("#drop").classList.remove("on"); dropInto(null, e.dataTransfer); });
 
 // ---------- 탭 ----------
+let tabNavPop = false;
 function selectTab(id){
+  if(!tabNavPop && id !== active){
+    if(!history.state?.tab) history.replaceState({tab: active}, "");
+    history.pushState({tab: id}, "");
+  }
   active = id; keep("pb_active", id);
   renderTabs(); renderCards();
   if(scrollY > $("#head").offsetTop) scrollTo(0, $("#head").offsetTop);
@@ -774,6 +861,12 @@ tabsEl.addEventListener("click", e => {
   const t = e.target.closest(".tab"); if(!t || e.target.closest("input")) return;
   if(t.dataset.id === curTab().id) renameTab(t.dataset.id); else selectTab(t.dataset.id);
 });
+addEventListener("popstate", e => {
+  const id = e.state?.tab;
+  if(id && tabOf(id) && id !== active){ tabNavPop = true; try{ selectTab(id); } finally{ tabNavPop = false; } }
+});
+$("#tabBack").onclick = () => history.back();
+$("#tabFwd").onclick = () => history.forward();
 tabsEl.addEventListener("wheel", e => { // 마우스 휠을 굴리면 탭 줄이 좌우로 움직인다
   if(Math.abs(e.deltaY) > Math.abs(e.deltaX)){ tabsEl.scrollLeft += e.deltaY; e.preventDefault(); }
 }, {passive: false});
@@ -862,14 +955,28 @@ sortable({box: cardsEl, item: ".card", handle: ".grip", axis: "y", onTab: true, 
   moveCard(id, t.id, index);
 }});
 
-// ---------- 찾기 (모든 탭) ----------
+// ---------- 찾기 (지금 탭) ----------
+// 글 칸 안에서 pos 부터 len 글자가 있는 자리(칸 기준 px)를 잰다: 같은 모양의 보이지 않는 상자에 글을 넣어 본다
+function textSpot(f, val, pos, len){
+  const cs = getComputedStyle(f), m = el("div");
+  for(const k of ["fontFamily", "fontSize", "fontWeight", "letterSpacing", "lineHeight", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+    "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth", "borderStyle", "boxSizing", "wordBreak", "overflowWrap", "tabSize"]) m.style[k] = cs[k];
+  Object.assign(m.style, {position: "absolute", visibility: "hidden", left: "-9999px", top: "0", width: f.offsetWidth + "px",
+    whiteSpace: f.tagName === "TEXTAREA" ? "pre-wrap" : "pre"});
+  const mk = el("span", {}, val.slice(pos, pos + len) || " ");
+  m.append(val.slice(0, pos), mk, val.slice(pos + len));
+  document.body.append(m);
+  const r = {x: mk.offsetLeft, y: mk.offsetTop, w: mk.offsetWidth, h: mk.offsetHeight};
+  m.remove();
+  return r;
+}
 const search = {
   on: false, hits: [], cur: -1,
   open(){ this.on = true; $("#searchbar").classList.add("on"); $("#q").focus(); $("#q").select(); if($("#q").value) this.run(false); },
   close(focusHit){
     this.on = false; $("#searchbar").classList.remove("on"); $("#qsnip").classList.remove("on");
     document.querySelectorAll(".hit").forEach(x => x.classList.remove("hit"));
-    document.querySelectorAll(".tab.found").forEach(x => x.classList.remove("found"));
+    $("#hitmark")?.remove();
     const h = this.hits[this.cur];
     if(focusHit && h && h.card){
       const f = cardsEl.querySelector(`[data-id="${h.card}"] ${h.field}`);
@@ -879,20 +986,16 @@ const search = {
   run(jump){
     const q = $("#q").value.toLowerCase();
     this.hits = [];
-    document.querySelectorAll(".tab.found").forEach(x => x.classList.remove("found"));
     if(q){
-      for(const t of data.tabs){
-        const tabHit = t.name.toLowerCase().includes(q);
-        if(tabHit) tabsEl.querySelector(`[data-id="${t.id}"]`)?.classList.add("found");
-        for(const c of t.cards){
-          for(const [field, val] of [[".title", c.title || ""], [".text", c.text || ""], [".paths", (c.paths || []).join("\n")]]){
-            const low = val.toLowerCase(); let p = low.indexOf(q);
-            while(p >= 0){ this.hits.push({tab: t.id, card: c.id, field, pos: p, val}); p = low.indexOf(q, p + q.length); }
-          }
+      const t = curTab();
+      for(const c of t.cards){
+        for(const [field, val] of [[".title", c.title || ""], [".text", c.text || ""], [".paths", (c.paths || []).join("\n")]]){
+          const low = val.toLowerCase(); let p = low.indexOf(q);
+          while(p >= 0){ this.hits.push({tab: t.id, card: c.id, field, pos: p, val}); p = low.indexOf(q, p + q.length); }
         }
-        if(tabHit && !t.cards.length) this.hits.push({tab: t.id, card: null, pos: 0, val: t.name});
       }
     }
+    if(!this.hits.length) $("#hitmark")?.remove();
     this.cur = Math.min(Math.max(this.cur, 0), this.hits.length - 1);
     if(jump) this.show(); else this.count();
   },
@@ -904,17 +1007,22 @@ const search = {
   show(){
     this.count();
     document.querySelectorAll(".card.hit").forEach(x => x.classList.remove("hit"));
+    $("#hitmark")?.remove();
     const h = this.hits[this.cur]; if(!h){ $("#qsnip").classList.remove("on"); return; }
-    if(curTab().id !== h.tab) selectTab(h.tab);
-    if(h.card){
-      const c = cardsEl.querySelector(`[data-id="${h.card}"]`);
-      if(c){
-        c.classList.add("hit");
-        const f = c.querySelector(h.field), r = (f && !f.hidden ? f : c).getBoundingClientRect();
-        // 찾은 글자가 있는 줄 근처로 옮긴다
-        const lineY = f && !f.hidden ? r.top + (h.val.slice(0, h.pos).split("\n").length - 1) * 28 : r.top;
-        scrollTo(0, scrollY + lineY - innerHeight / 2);
+    const c = cardsEl.querySelector(`[data-id="${h.card}"]`);
+    if(c){
+      c.classList.add("hit");
+      const f = c.querySelector(h.field);
+      if(f && f.hidden){ // 숨긴 칸(제목·경로)에서 찾았으면 펼친다
+        edit(h.card, {[{".title": "showTitle", ".paths": "showPaths"}[h.field]]: true}, 0); renderCards();
       }
+      if(f && !f.hidden){
+        // 찾은 글자가 화면 가운데 오게 옮기고 노란 표시를 붙인다
+        const sp = textSpot(f, h.val, h.pos, $("#q").value.length), r = f.getBoundingClientRect();
+        const top = r.top + scrollY + sp.y - f.scrollTop, left = r.left + scrollX + sp.x - f.scrollLeft;
+        scrollTo(0, top - innerHeight / 2);
+        document.body.append(el("div", {id: "hitmark", style: `left:${left - 2}px;top:${top - 1}px;width:${sp.w + 4}px;height:${sp.h + 2}px`}));
+      } else scrollTo(0, scrollY + c.getBoundingClientRect().top - innerHeight / 3);
     }
     const n = $("#q").value.length, a = Math.max(0, h.pos - 30);
     const esc = s => s.replace(/[&<>]/g, m => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[m])).replace(/\n/g, " ");
@@ -923,6 +1031,7 @@ const search = {
   },
 };
 $("#q").addEventListener("input", () => { search.cur = 0; search.run(true); });
+addEventListener("resize", () => { if(search.on && $("#hitmark")) search.show(); });
 $("#q").addEventListener("keydown", e => {
   if(e.key === "Enter"){ e.preventDefault(); search.step(e.shiftKey ? -1 : 1); }
   if(e.key === "Escape"){ e.preventDefault(); search.close(true); }
@@ -932,7 +1041,9 @@ $("#qprev").onclick = () => search.step(-1);
 $("#qclose").onclick = () => search.close(false);
 $("#searchBtn").onclick = () => search.on ? search.close(false) : search.open();
 document.addEventListener("keydown", e => {
-  if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f"){ e.preventDefault(); search.open(); }
+  if($("#viewer").classList.contains("on") && (e.key === "ArrowLeft" || e.key === "ArrowRight")){ e.preventDefault(); stepView(e.key === "ArrowLeft" ? -1 : 1); }
+  else if(e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")){ e.preventDefault(); e.key === "ArrowLeft" ? history.back() : history.forward(); }
+  else if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f"){ e.preventDefault(); search.open(); }
   else if(e.key === "F3"){ e.preventDefault(); search.on ? search.step(e.shiftKey ? -1 : 1) : search.open(); }
   else if(e.key === "Escape"){ $("#viewer").classList.remove("on"); closeMenu(); }
 });
@@ -1090,14 +1201,20 @@ async function takeShared(){
       const parts = [it.title, it.text];
       if(it.url && !(it.text || "").includes(it.url)) parts.push(it.url);
       const text = [...new Set(parts.filter(Boolean))].join("\n");
-      const images = [], files = [];
+      const fs = [];
       for(const k of it.files){
         const r = await c.match(k); if(!r) continue;
-        const b = await r.blob(), f = new File([b], decodeURIComponent(r.headers.get("X-Name") || "") || "파일", {type: b.type});
-        if(f.type.startsWith("image/") || IMG_RE.test(f.name)) images.push(await store.upload(await normalize(f)));
-        else files.push(await store.uploadFile(f));
+        const b = await r.blob();
+        fs.push(new File([b], decodeURIComponent(r.headers.get("X-Name") || "") || "파일", {type: b.type}));
       }
+      let n = 0;
+      if(fs.length) toast(`${fs.length}개 올리는 중`);
+      const res = fs.length ? await store.uploadAll(fs, () => toast(`올리는 중 ${++n}/${fs.length}`)) : [];
+      const bad = res.filter(r => r.error);
+      if(fs.length && bad.length === fs.length && !text) throw new Error(bad[0].error);
+      const images = res.filter(r => r.img).map(r => r.img), files = res.filter(r => r.file).map(r => r.file);
       addCard({text, images, files, showImages: images.length > 0});
+      if(bad.length) setTimeout(() => toast(`${bad.length}개는 넣지 못했어요: ${bad[0].error}`), 2500);
       for(const k of it.files) await c.delete(k);
       await c.delete(req);
       toast("공유받은 내용을 새 칸에 넣었어요" + (images.length ? ` (사진 ${images.length}장)` : "") + (files.length ? ` (파일 ${files.length}개)` : ""));
