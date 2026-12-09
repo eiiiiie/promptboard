@@ -443,7 +443,7 @@ function op(o, delay = 0){
 }
 function schedule(delay){
   setStatus("저장 중");
-  clearTimeout(flushTimer); flushTimer = setTimeout(flush, IS_PC ? delay : Math.max(delay, 1200));
+  clearTimeout(flushTimer); flushTimer = setTimeout(flush, IS_PC ? delay : Math.max(delay, 400));
 }
 async function flush(){
   if(inFlight || !outbox.length) return;
@@ -562,7 +562,7 @@ function updateCard(e, c, i){
     e.dataset.imgs = key;
     e.querySelector(".imgzone").replaceChildren(...(c.images || []).map(im => {
       const name = im.replace(/^img:/, "");
-      const img = el("img", {loading: "lazy", alt: "", onclick: () => { const all = [...e.querySelectorAll(".imgzone img")]; view(all.map(x => x.src), all.indexOf(img)); }});
+      const img = el("img", {loading: "lazy", alt: "", onerror: () => retryImg(img), onclick: () => { const all = [...e.querySelectorAll(".imgzone img")]; view(all.map(x => x.src), all.indexOf(img)); }});
       img.src = store.imgSrc(name, img);
       return el("div", {class: "im"}, img,
         IS_PC ? el("button", {class: "ib cp", title: "이 이미지만 복사", onclick: ev => copyImage(img.src, ev.currentTarget)}, "복사") : null,
@@ -572,6 +572,11 @@ function updateCard(e, c, i){
     ...(IS_PC ? [el("button", {onclick: () => pickFiles(e.dataset.id)}, "파일에서 넣기")]
       : [el("button", {onclick: () => pickImages(e.dataset.id)}, "+ 사진 넣기"), el("button", {onclick: () => pickFiles(e.dataset.id)}, "+ 파일 넣기")]));
   }
+}
+function retryImg(img){
+  const n = +(img.dataset.retry || 0); if(n >= 20 || !IS_PC) return;
+  img.dataset.retry = n + 1;
+  setTimeout(() => { img.src = img.src.split("?")[0] + "?r=" + (n + 1); }, 1000 + n * 500);
 }
 function shown(c, key){
   const has = {showTitle: !!c.title, showImages: !!(c.images || []).length, showPaths: !!(c.paths || []).length}[key];
