@@ -47,7 +47,7 @@ input,textarea{font:inherit;color:inherit}
 .tab .x:hover{color:var(--red)}
 .tab input{width:260px;border:1px solid var(--red);padding:0 4px;background:#fff}
 #addTab{flex:none;align-self:flex-start;padding:8px 12px}
-.tabnav{flex:none;align-self:flex-start;padding:8px 7px;font-size:13px;color:var(--sub)}
+.tabnav{flex:none;align-self:flex-start;padding:5px 8px;font-size:19px;line-height:1.2;color:var(--sub)}
 
 #searchbar{display:none;max-width:1100px;margin:0 auto;padding:6px 38px 8px;gap:6px;align-items:center;flex-wrap:wrap}
 #searchbar.on{display:flex}
@@ -160,8 +160,8 @@ dialog::backdrop{background:rgba(40,30,10,.35)}
 </div>
 <div id="head">
   <div class="tabrow">
-    <button class="tabnav" id="tabBack" title="이전 탭으로 (마우스 뒤로 버튼, Alt+왼쪽)">◀</button>
-    <button class="tabnav" id="tabFwd" title="다음 탭으로 (마우스 앞으로 버튼, Alt+오른쪽)">▶</button>
+    <button class="tabnav" id="tabBack" title="방금 보던 탭으로 되돌아가기 (마우스 뒤로 버튼, Alt+왼쪽)">↶</button>
+    <button class="tabnav" id="tabFwd" title="되돌아가기 취소 (마우스 앞으로 버튼, Alt+오른쪽)">↷</button>
     <div id="tabs" role="tablist" aria-label="탭"></div>
     <button id="addTab" title="새 탭">+</button>
   </div>
