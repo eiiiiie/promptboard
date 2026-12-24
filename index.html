@@ -181,7 +181,6 @@ dialog::backdrop{background:rgba(40,30,10,.35)}
   <div id="empty" hidden>이 탭에는 칸이 없어요. 아래 '+ 새 칸'으로 만드세요.</div>
   <button id="addCard">+ 새 칸</button>
 </main>
-<input type="file" id="filePick" accept="image/*" multiple hidden>
 <input type="file" id="anyPick" multiple hidden>
 <div id="toast"><span id="toastMsg"></span><button id="toastBtn" hidden></button></div>
 <div id="viewer"><img alt=""><button class="vnav" id="vprev" title="이전 이미지 (왼쪽 화살표)">‹</button><button class="vnav" id="vnext" title="다음 이미지 (오른쪽 화살표)">›</button><span id="vcount"></span></div>
@@ -309,6 +308,7 @@ const local = {
 const cloud = {
   repo: load("pb_repo", ""), token: load("pb_token", ""),
   remote: null, sha: null, etag: null, oldShas: new Set(), imgCache: new Map(),
+  up: new Map(), headP: null, // up: 아직 안 올린 사진·파일 (저장소 경로, 내용)
   async gh(method, path, {body, headers = {}} = {}){
     const r = await fetch(`https://api.github.com/repos/${this.repo}${path}`, {method, cache: "no-store",
       headers: {Authorization: "Bearer " + this.token, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", ...headers,
@@ -327,9 +327,90 @@ const cloud = {
     const text = j.encoding === "base64" ? b64ToText(j.content)
       : await (await this.gh("GET", "/git/blobs/" + j.sha, {headers: {Accept: "application/vnd.github.raw"}})).text();
     this.remote = JSON.parse(text); this.sha = j.sha; this.etag = r.headers.get("ETag");
+    this.snap();
     return true;
   },
+  // 마지막으로 받은 내용을 폰에 남겨, 다음에 열 때 받기를 기다리지 않고 바로 보여 준다
+  snap(){ // 너무 크면 남기지 않는다. 브라우저가 주는 자리(5MB)는 아직 못 보낸 변경이 먼저 써야 한다
+    const s = {repo: this.repo, sha: this.sha, etag: this.etag, remote: this.remote};
+    keep("pb_snap", JSON.stringify(s).length < 1.5e6 ? s : null);
+  },
+  async restore(){
+    const s = load("pb_snap", null);
+    if(s && s.repo === this.repo && s.remote?.tabs){ this.remote = s.remote; this.sha = s.sha; this.etag = s.etag; this.ready = true; }
+    // 다 못 올리고 앱이 닫혔던 사진·파일을 이어서 올린다. 어느 칸에도 안 쓰이는 것은 버린다
+    const c = await caches.open(UP_CACHE), need = JSON.stringify(outbox);
+    for(const r of await c.keys()){
+      const path = new URL(r.url).pathname.split("/up/")[1], name = path.split("/")[1];
+      if(!need.includes(name)){ await c.delete(r); continue; }
+      const b = await (await c.match(r)).blob();
+      this.up.set(path, new Uint8Array(await b.arrayBuffer()));
+      if(path.startsWith("images/")) this.imgCache.set(name, URL.createObjectURL(b));
+    }
+  },
+  // 올릴 것을 폰에 먼저 보관한다. 실제로 올리는 일은 send 가 글과 함께 한 번에 한다
+  async hold(items){
+    const c = await caches.open(UP_CACHE);
+    await Promise.all([...items].map(([path, buf]) => c.put("up/" + path, new Response(new Blob([buf], {type: MIME_OF[path.split(".")[1]] || ""})))));
+    for(const [path, buf] of items) this.up.set(path, buf);
+  },
+  async release(paths){
+    for(const p of paths) this.up.delete(p);
+    const c = await caches.open(UP_CACHE);
+    await Promise.all(paths.map(p => c.delete("up/" + p)));
+  },
+  async gql(query, variables){
+    const r = await fetch("https://api.github.com/graphql", {method: "POST", cache: "no-store",
+      headers: {Authorization: "Bearer " + this.token, "Content-Type": "application/json"}, body: JSON.stringify({query, variables})}).catch(e => { throw Object.assign(e, {offline: true}); });
+    const j = await r.json().catch(() => ({}));
+    if(!r.ok || j.errors || !j.data) throw Object.assign(new Error(j.errors?.[0]?.message || "저장소에 올리지 못했어요 (" + r.status + ")"), {type: j.errors?.[0]?.type || r.status});
+    return j.data;
+  },
+  // 저장소의 지금 상태: 마지막 기록과 data.json 의 번호. 사진을 고르는 순간 미리 물어 둔다
+  async head(){
+    const [owner, name] = this.repo.split("/");
+    const b = (await this.gql(`query($o:String!,$n:String!){repository(owner:$o,name:$n){defaultBranchRef{name target{oid ... on Commit{file(path:"data.json"){oid}}}}}}`,
+      {o: owner, n: name})).repository.defaultBranchRef;
+    return {branch: b.name, oid: b.target.oid, data: b.target.file?.oid || null};
+  },
+  warm(){ this.headP = this.head(); this.headP.catch(() => {}); },
+  // 사진·파일과 바뀐 글을 요청 한 번으로 저장한다
+  async sendAll(ops, paths){
+    const left = [...paths];
+    for(let n = 0; n < 5; n++){
+      const h = await (this.headP || this.head()); this.headP = null;
+      if(!this.remote || h.data !== this.sha){
+        this.etag = null; await this.fetch();
+        if(h.data !== this.sha){ await sleep(400 * n); continue; }
+      }
+      try{
+        for(let at = h.oid; ;){
+          const part = []; let size = 0; // 한 번에 너무 크지 않게 나눈다
+          while(left.length > part.length && (!part.length || size + this.up.get(left[part.length]).length <= FAST_MAX)) size += this.up.get(left[part.length]).length, part.push(left[part.length]);
+          const last = part.length === left.length, cand = last ? applyOps(clone(this.remote), ops) : null;
+          const add = part.map(p => ({path: p, contents: bytesToB64(this.up.get(p))}));
+          if(last) add.push({path: "data.json", contents: textToB64(JSON.stringify(cand))});
+          const c = (await this.gql(`mutation($i:CreateCommitOnBranchInput!){createCommitOnBranch(input:$i){commit{oid file(path:"data.json"){oid}}}}`,
+            {i: {branch: {repositoryNameWithOwner: this.repo, branchName: h.branch}, message: {headline: "PromptBoard (폰)"}, expectedHeadOid: at, fileChanges: {additions: add}}})).createCommitOnBranch.commit;
+          left.splice(0, part.length); at = c.oid;
+          if(!last) continue;
+          if(this.sha && this.sha !== c.file.oid) this.oldShas.add(this.sha);
+          this.remote = cand; this.sha = c.file.oid; this.etag = null; this.snap();
+          return;
+        }
+      }catch(e){ if(e.type !== "STALE_DATA") throw e; } // 그 사이 다른 기기가 저장함: 새 상태 위에 다시
+    }
+    throw new Error("다른 기기와 동시에 고치는 중이라 다시 시도할게요");
+  },
   async send(ops){
+    const paths = [...this.up.keys()];
+    if(paths.length){
+      try{ await this.sendAll(ops, paths); await this.release(paths); return; }
+      catch(e){
+        if(e.offline) throw e; // 인터넷 끊김: 나중에 다시
+        await this.commitBlobs(paths.map(p => [p, this.up.get(p)])); await this.release(paths); // 다른 통로로 올리고, 글은 아래에서 저장
+      }
+    }
     for(let n = 0; n < 6; n++){
       if(!this.remote) await this.fetch();
       const cand = applyOps(clone(this.remote), ops);
@@ -340,28 +421,18 @@ const cloud = {
       if(!r.ok) throw new Error("저장소에 쓰지 못했어요 (" + r.status + ")");
       const j = await r.json();
       if(this.sha) this.oldShas.add(this.sha);
-      this.remote = cand; this.sha = j.content.sha; this.etag = null;
+      this.remote = cand; this.sha = j.content.sha; this.etag = null; this.headP = null; this.snap();
       return;
     }
     throw new Error("다른 기기와 동시에 고치는 중이라 다시 시도할게요");
-  },
-  async upload(blob){
-    const buf = new Uint8Array(await blob.arrayBuffer());
-    const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", buf))].map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
-    const name = hash + "." + ({"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/bmp": "bmp"}[blob.type] || "jpg");
-    const r = await this.gh("PUT", "/contents/images/" + name, {body: {message: "image", content: bytesToB64(buf)}});
-    if(!r.ok && r.status !== 422) throw new Error("이미지를 올리지 못했어요 (" + r.status + ")");
-    this.imgCache.set(name, URL.createObjectURL(blob));
-    return "img:" + name;
   },
   async ghJson(method, path, body){
     const r = await this.gh(method, path, {body});
     if(!r.ok) throw new Error(`저장소에 올리지 못했어요 (${r.status})`);
     return r.json();
   },
-  // 여러 개를 한 번에 올린다: 내용은 동시에 보내고, 저장소 기록(commit)은 한 번만 만든다.
-  // 결과는 고른 순서 그대로 [{img}|{file}|{error}]
-  async uploadAll(files, onStep){
+  // 올릴 수 있게 준비한다. out 은 고른 순서 그대로 [{img}|{file}|{error}], items 는 저장소 경로와 내용
+  async prep(files){
     const out = [], items = new Map();
     await pool(files, 3, async (f, i) => {
       try{
@@ -378,8 +449,11 @@ const cloud = {
         }
       }catch(e){ out[i] = {error: `${f.name}: ${e.message}`}; }
     });
-    if(!items.size) return out;
-    const list = [...items];
+    return {out, items};
+  },
+  // 큰 파일용: 내용은 동시에 보내고, 저장소 기록(commit)은 한 번만 만든다
+  async commitBlobs(list, onStep){
+    this.headP = null;
     const shas = await pool(list, 4, async ([, buf]) => {
       const j = await this.ghJson("POST", "/git/blobs", {content: bytesToB64(buf), encoding: "base64"});
       onStep?.(); return j.sha;
@@ -392,20 +466,11 @@ const cloud = {
         tree: list.map(([path], i) => ({path, mode: "100644", type: "blob", sha: shas[i]}))});
       const cm = await this.ghJson("POST", "/git/commits", {message: "upload", tree: tree.sha, parents: [ref.object.sha]});
       const r = await this.gh("PATCH", "/git/refs/heads/" + this.branch, {body: {sha: cm.sha}});
-      if(r.ok) return out;
+      if(r.ok) return;
       if(r.status !== 422 && r.status !== 409) throw new Error(`저장소에 올리지 못했어요 (${r.status})`);
       await sleep(500 * (n + 1));
     }
     throw new Error("저장소가 바빠서 올리지 못했어요. 다시 해 주세요");
-  },
-  // 사진이 아닌 파일: 저장소 files/<해시> 에 올린다. PC 프로그램이 받아서 원래 이름으로 저장한다
-  async uploadFile(f){
-    if(f.size > MAX_FILE) throw new Error(`${f.name}: ${Math.round(MAX_FILE / 1048576)}MB 보다 큰 파일은 올릴 수 없어요`);
-    const buf = new Uint8Array(await f.arrayBuffer());
-    const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", buf))].map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
-    const r = await this.gh("PUT", "/contents/files/" + hash, {body: {message: "file", content: bytesToB64(buf)}});
-    if(!r.ok && !(r.status === 422 && /sha/.test(await r.text()))) throw new Error(`${f.name} 을(를) 올리지 못했어요 (${r.status})`); // 422 + sha: 이미 있음
-    return hash + "/" + safeName(f.name);
   },
   imgSrc(name, img){
     if(this.imgCache.has(name)) return this.imgCache.get(name);
@@ -415,6 +480,7 @@ const cloud = {
     return "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
   },
   async next(){
+    if(this.ready){ this.ready = false; return clone(this.remote); }
     for(;;){
       if(await this.fetch()) return clone(this.remote);
       await sleep(document.hidden ? 30000 : 4000);
@@ -422,6 +488,8 @@ const cloud = {
   },
 };
 const IMG_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/bmp": "bmp"};
+const MIME_OF = Object.fromEntries(Object.entries(IMG_EXT).map(([m, x]) => [x, m]));
+const UP_CACHE = "pb-up", FAST_MAX = 8 * 1048576; // 한 요청에 담는 크기. 20MB 는 10초쯤 걸려서 큰 파일은 따로 올린다
 const isImg = f => f.type.startsWith("image/") || IMG_RE.test(f.name || "");
 async function hashOf(buf){ return [...new Uint8Array(await crypto.subtle.digest("SHA-256", buf))].map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32); }
 // 목록을 n 개씩 동시에 처리하고, 결과는 원래 순서대로 돌려준다
@@ -433,7 +501,7 @@ async function pool(list, n, fn){
 const MAX_FILE = 30 * 1048576; // 저장소가 한 번에 받는 한도(시험해 보니 35MB 는 되고 48MB 는 안 됨)보다 여유 있게
 const safeName = n => (n || "파일").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").slice(0, 150) || "파일";
 function b64ToText(b64){ const bin = atob(b64.replace(/\s/g, "")); return new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0))); }
-function bytesToB64(bytes){ let s = ""; for(let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(s); }
+function bytesToB64(bytes){ if(bytes.toBase64) return bytes.toBase64(); let s = ""; for(let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(s); }
 function textToB64(t){ return bytesToB64(new TextEncoder().encode(t)); }
 
 const store = IS_PC ? local : cloud;
@@ -600,7 +668,7 @@ function updateCard(e, c, i){
     }),
     el("span", {class: "hint pc-only"}, "이미지·파일·폴더를 여기에 끌어다 놓거나, 이 칸을 누른 뒤 Ctrl+V"),
     ...(IS_PC ? [el("button", {onclick: () => pickFiles(e.dataset.id)}, "파일에서 넣기")]
-      : [el("button", {onclick: () => pickImages(e.dataset.id)}, "+ 사진 넣기"), el("button", {onclick: () => pickFiles(e.dataset.id)}, "+ 파일 넣기")]));
+      : [el("button", {onclick: () => pickImages(e.dataset.id)}, "+ 사진 넣기"), el("button", {onclick: ev => pickFiles(e.dataset.id, ev.currentTarget)}, "+ 파일 넣기")]));
   }
 }
 function retryImg(img){
@@ -654,7 +722,7 @@ function delCard(id){
 function cardMenu(id, anchor){
   const [, , c] = findCard(id); if(!c) return;
   popMenu(anchor, [
-    ...(IS_PC ? [] : [["파일 넣기", () => pickFiles(id)]]),
+    ...(IS_PC ? [] : [["파일 넣기", () => pickFiles(id, anchor)]]),
     ["글만 복사", () => copyText(cardText(c)).then(() => toast("글을 복사했어요"), e => toast(e.message))],
     "sep", "lbl:다른 탭으로 옮기기",
     ...data.tabs.filter(t => t.id !== curTab().id).map(t => [t.name, () => moveCard(id, t.id)]),
@@ -715,9 +783,10 @@ async function toPng(blob){
 
 // ---------- 이미지 ----------
 const OK_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"];
+const PHOTO_MAX = 1.5e6; // 폰에서 이보다 큰 사진은 긴 쪽 2560 으로 줄여 올린다
 async function normalize(f){
-  if(OK_TYPES.includes(f.type) && (IS_PC || f.size < 4e6)) return f;
-  const bmp = await createImageBitmap(f); // HEIC 나 아주 큰 사진은 JPG 로 바꾸고 줄인다
+  if(OK_TYPES.includes(f.type) && (IS_PC || f.size < PHOTO_MAX || f.type === "image/gif")) return f;
+  const bmp = await createImageBitmap(f); // HEIC 나 큰 사진은 JPG 로 바꾸고 줄인다
   const k = Math.min(1, 2560 / Math.max(bmp.width, bmp.height));
   const cv = el("canvas"); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
   cv.getContext("2d").drawImage(bmp, 0, 0, cv.width, cv.height);
@@ -732,6 +801,7 @@ function addImages(cardId, files){
 // 이미지와 파일을 고른 순서 그대로 칸에 넣는다
 async function addMedia(cardId, files){
   files = [...files]; if(!files.length) return 0;
+  if(!IS_PC) return addFast(cardId, files);
   const total = files.length; let n = 0;
   toast(`${total}개 올리는 중`);
   let res;
@@ -749,6 +819,39 @@ async function addMedia(cardId, files){
   toast((done ? `${done}개를 넣었어요` : "넣지 못했어요") + (bad.length ? ` (${bad.length}개 실패: ${bad[0].error})` : ""));
   return done;
 }
+// 폰: 고르자마자 칸에 보여 주고, 올리기는 뒤에서 한다. 올리기 전에 앱이 닫혀도 다음에 열면 이어서 올린다
+async function addFast(cardId, files){
+  const photos = files.filter(isImg);
+  if(!cardId || !findCard(cardId)[2]) cardId = addCard({images: [], showImages: photos.length > 0});
+  cloud.warm();
+  const zone = cardsEl.querySelector(`[data-id="${cardId}"] .imgzone`), urls = photos.map(f => URL.createObjectURL(f));
+  if(zone && photos.length){
+    zone.hidden = false; findCard(cardId)[2].showImages = true;
+    zone.querySelector(":scope > :not(.im)").before(...urls.map(u => el("div", {class: "im"}, el("img", {src: u, alt: ""}))));
+  }
+  const {out, items} = await cloud.prep(files), bad = out.filter(r => r.error);
+  let lost = "";
+  if(items.size) try{
+    if([...items.values()].some(b => b.length > FAST_MAX)) throw 0; // 큰 파일은 다 올린 뒤에 칸에 넣는다
+    await cloud.hold(items);
+  }catch{
+    let n = 0; toast(`${items.size}개 올리는 중`);
+    try{ await cloud.commitBlobs([...items], () => toast(`올리는 중 ${++n}/${items.size}`)); }
+    catch(e){ lost = e.message; }
+  }
+  const images = lost ? [] : out.filter(r => r.img).map(r => r.img), fls = lost ? [] : out.filter(r => r.file).map(r => r.file);
+  const [, , c] = findCard(cardId);
+  if(c && images.length + fls.length){
+    edit(cardId, {images: [...new Set([...(c.images || []), ...images])], files: [...new Set([...(c.files || []), ...fls])],
+      ...(images.length ? {showImages: true} : {})}, 0);
+    flush();
+  } else if(zone) delete zone.closest(".card").dataset.imgs; // 못 넣은 사진을 화면에서 뺀다
+  renderCards();
+  urls.forEach(u => URL.revokeObjectURL(u));
+  const done = images.length + fls.length;
+  toast((done ? `${done}개를 넣었어요` : "넣지 못했어요") + (lost ? ` (${lost})` : bad.length ? ` (${bad.length}개 실패: ${bad[0].error})` : ""));
+  return {done, lost};
+}
 function removeImage(cardId, im){
   const [, , c] = findCard(cardId); if(!c) return;
   const before = c.images.slice();
@@ -763,14 +866,29 @@ function removeFile(cardId, f){
   renderCards();
   toast("파일을 뺐어요", "되돌리기", () => { edit(cardId, {files: before}, 0); renderCards(); });
 }
-function pickFiles(cardId){ pickTarget = cardId; $("#anyPick").click(); }
-$("#anyPick").addEventListener("change", e => {
-  const fs = [...e.target.files]; e.target.value = "";
-  addMedia(pickTarget, fs);
-});
 let pickTarget = null;
-function pickImages(cardId){ pickTarget = cardId; $("#filePick").click(); }
-$("#filePick").addEventListener("change", e => { addImages(pickTarget, e.target.files); e.target.value = ""; });
+function pick(cardId, accept, capture){
+  pickTarget = cardId;
+  const i = $("#anyPick"); i.accept = accept; i.multiple = !capture;
+  if(capture) i.setAttribute("capture", "environment"); else i.removeAttribute("capture");
+  i.click();
+}
+$("#anyPick").addEventListener("change", e => { const fs = [...e.target.files]; e.target.value = ""; addMedia(pickTarget, fs); });
+// 폰의 '파일'을 바로 연다. 그 기능이 없는 브라우저는 예전 고르기 창으로 연다
+async function pickDocs(cardId){
+  if(IS_PC || !window.showOpenFilePicker) return pick(cardId, "");
+  let hs;
+  try{ hs = await showOpenFilePicker({multiple: true}); }
+  catch(e){ if(e.name !== "AbortError") pick(cardId, ""); return; }
+  addMedia(cardId, await Promise.all(hs.map(h => h.getFile())));
+}
+// 휴대폰의 고르기 창은 '모든 파일'일 때 갤러리를 보여 주지 않아서, 어디서 고를지 먼저 묻는다
+function pickFiles(cardId, anchor){
+  if(IS_PC) return pick(cardId, "");
+  popMenu(anchor, ["lbl:어디서 넣을까요", ["갤러리", () => pick(cardId, "image/*,video/*")], ["파일", () => pickDocs(cardId)],
+    ["사진 찍기", () => pick(cardId, "image/*", true)], ["동영상 찍기", () => pick(cardId, "video/*", true)]]);
+}
+function pickImages(cardId){ pick(cardId, "image/*"); }
 const viewer = {list: [], i: 0, x: null, moved: false};
 function view(list, i = 0){ viewer.list = list; viewer.i = Math.max(0, i); showView(); $("#viewer").classList.add("on"); }
 function showView(){
@@ -1253,7 +1371,7 @@ async function takeShared(){
   selectTab(SHARE_ID);
   for(const req of reqs){
     try{
-      const it = await (await c.match(req)).json();
+      const it = await (await c.match(req)).json(), id = "s" + req.url.split("/share-item/")[1]; // 칸 번호를 정해 두면 이어서 넣어도 칸이 두 개가 되지 않는다
       const parts = [it.title, it.text];
       if(it.url && !(it.text || "").includes(it.url)) parts.push(it.url);
       const text = [...new Set(parts.filter(Boolean))].join("\n");
@@ -1263,22 +1381,18 @@ async function takeShared(){
         const b = await r.blob();
         fs.push(new File([b], decodeURIComponent(r.headers.get("X-Name") || "") || "파일", {type: b.type}));
       }
-      let n = 0;
-      if(fs.length) toast(`${fs.length}개 올리는 중`);
-      const res = fs.length ? await store.uploadAll(fs, () => toast(`올리는 중 ${++n}/${fs.length}`)) : [];
-      const bad = res.filter(r => r.error);
-      if(fs.length && bad.length === fs.length && !text) throw new Error(bad[0].error);
-      const images = res.filter(r => r.img).map(r => r.img), files = res.filter(r => r.file).map(r => r.file);
-      addCard({text, images, files, showImages: images.length > 0}, tabOf(SHARE_ID));
-      if(bad.length) setTimeout(() => toast(`${bad.length}개는 넣지 못했어요: ${bad[0].error}`), 2500);
+      if(!findCard(id)[2]) addCard({id, text, images: [], showImages: fs.some(isImg)}, tabOf(SHARE_ID));
+      const r = fs.length ? await addFast(id, fs) : {done: 0};
+      if(r.lost) throw new Error(r.lost);
       for(const k of it.files) await c.delete(k);
       await c.delete(req);
-      toast("공유함에 넣었어요" + (images.length ? ` (사진 ${images.length}장)` : "") + (files.length ? ` (파일 ${files.length}개)` : ""));
+      if(r.done || !fs.length) toast("공유함에 넣었어요" + (r.done ? ` (${r.done}개)` : ""));
     }catch(e){ toast("공유받은 것을 넣지 못했어요. 인터넷이 되면 앱을 다시 열어 주세요 (" + e.message + ")"); }
   }
 }
 if(!IS_PC && !cloud.token) $("#setup").classList.add("on");
-else poll();
+else if(IS_PC) poll();
+else cloud.restore().catch(() => {}).finally(poll);
 </script>
 </body>
 </html>
