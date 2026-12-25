@@ -86,6 +86,7 @@ main{max-width:1100px;margin:0 auto;padding:24px 38px 120px}
 .fchip{display:flex;align-items:center;gap:6px;border:1px solid var(--card-line);background:#fffdf7;padding:4px 4px 4px 10px;font-size:13px;max-width:100%}
 .fchip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fchip button{border:0;background:none;color:var(--sub);cursor:pointer;font-size:15px;padding:0 6px}
+.wait{opacity:.45} /* 아직 보내는 중 */
 .im{position:relative;height:110px;border:1px solid var(--card-line);background:#fff}
 .im img{height:100%;display:block;cursor:zoom-in;min-width:60px}
 .im .ib{position:absolute;top:4px;display:none;padding:0 6px;font-size:12px;background:rgba(40,32,24,.75);color:#fff;border:none}
@@ -102,9 +103,9 @@ main{max-width:1100px;margin:0 auto;padding:24px 38px 120px}
 .menu button:hover{background:var(--hover)}
 .menu .sep{height:1px;background:var(--card-line);margin:4px}
 .menu .lbl{font-size:12px;color:var(--sub);padding:4px 12px}
-#toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:80;background:#3b342c;color:#fbf7ee;padding:9px 16px;display:none;align-items:center;gap:12px;box-shadow:0 6px 20px rgba(0,0,0,.25);max-width:92vw;font-size:14px}
+#toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:80;background:#3b342c;color:#fbf7ee;padding:9px 16px;display:none;align-items:center;gap:12px;box-shadow:0 6px 20px rgba(0,0,0,.25);width:max-content;max-width:92vw;font-size:14px}
 #toast.on{display:flex}
-#toast button{background:none;border-color:#8c806d;color:#fbf7ee}
+#toast button{flex:none;background:none;border-color:#8c806d;color:#fbf7ee}
 #viewer{position:fixed;inset:0;z-index:90;background:rgba(20,16,10,.88);display:none;align-items:center;justify-content:center;cursor:zoom-out}
 #viewer.on{display:flex}
 #viewer img{max-width:96vw;max-height:94vh;user-select:none}
@@ -213,6 +214,7 @@ const $ = s => document.querySelector(s);
 const tabsEl = $("#tabs"), cardsEl = $("#cards");
 let data = null, rev = 0, active = load("pb_active", "");
 let outbox = load("pb_outbox", []), inFlight = 0, flushTimer = null, backoff = 1000;
+const ME = uid(); let seq = 0; // 폰의 변경에 붙이는 보낸 이와 차례
 let selCard = null; // 마지막으로 누른 칸 (붙여넣기 대상)
 
 function load(k, d){ try{ const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); }catch{ return d; } }
@@ -248,6 +250,12 @@ function applyOps(d, ops){
   const find = id => { for(const t of tabs){ const i = t.cards.findIndex(c => c.id === id); if(i >= 0) return [t, i, t.cards[i]]; } return [null, -1, null]; };
   const at = (i, n) => Number.isInteger(i) ? Math.max(0, Math.min(i, n)) : n;
   for(const o of ops){
+    if(o.n){ // 폰의 변경: 와이파이와 저장소 두 길로 겹쳐 와도 한 번만 적용한다
+      const m = d.marks = d.marks || {};
+      if((m[o.by] || 0) >= o.n) continue;
+      m[o.by] = o.n;
+      const k = Object.keys(m); if(k.length > 50) delete m[k.reduce((a, b) => m[b] < m[a] ? b : a)];
+    }
     if((o.op === "tab_del" || o.op === "tab_move") && o.id === SHARE_ID) continue;
     if(o.op === "tab_put"){ const c = tab(o.tab.id); if(c) c.name = o.tab.name || c.name; else tabs.splice(at(o.index, tabs.length), 0, {id: o.tab.id, name: o.tab.name || "작업", cards: []}); }
     else if(o.op === "tab_move"){ const c = tab(o.id); if(c){ tabs.splice(tabs.indexOf(c), 1); tabs.splice(at(o.index, tabs.length), 0, c); } }
@@ -286,12 +294,12 @@ const local = {
     return r.json();
   },
   send(ops){ return this.req("/api/ops", ops); },
-  async upload(blob){ return (await this.req("/api/image", blob, blob.type)).name; },
+  async upload(f){ return (await this.req("/api/image", f, imgType(f))).name; },
   async uploadFile(f){ return (await this.req("/api/file?name=" + encodeURIComponent(f.name || ""), f, "application/octet-stream")).name; },
   async uploadAll(files, onStep){
     const out = [];
     for(const f of files){
-      try{ out.push(isImg(f) ? {img: await this.upload(await normalize(f))} : {file: await this.uploadFile(f)}); }
+      try{ out.push(isImg(f) ? {img: await this.upload(f)} : {file: await this.uploadFile(f)}); }
       catch(e){ out.push({error: `${f.name}: ${e.message}`}); }
       onStep?.();
     }
@@ -305,7 +313,90 @@ const local = {
   },
 };
 
+// ---------- 같은 와이파이의 PC 로 바로 보내는 길 ----------
+// GitHub 를 거치지 않고 PC 프로그램과 바로 주고받는다. 주소와 열쇠는 비공개 저장소의 lan.json 에 있고, 오가는 내용은 모두 그 열쇠로 잠근다.
+// 크롬의 '로컬 네트워크 접근' 허용이 있어야 한다. 안 되면(다른 와이파이, 꺼진 PC, 다른 브라우저) 저장소를 거쳐 보낸다.
+const LAN_WAIT = 2500, LAN_AGAIN = 20000, LAN_POLL = 30000; // 답을 기다리는 시간, 다시 찾아보는 간격, 바뀔 때까지 기다리는 시간
+const lan = {
+  info: load("pb_lan", null), on: false, trying: null, at: 0, since: null, first: null, stop: null, sent: new Map(),
+  ops: load("pb_lanops", []), // PC 가 받았지만 저장소에는 아직 안 올라간 내 변경. 와이파이를 벗어나면 이것까지 얹어서 보여 주고 보낸다
+  async state(){ for(const name of ["local-network", "local-network-access"]) try{ return (await navigator.permissions.query({name})).state; }catch{} return "denied"; },
+  async load(){ // 주소가 바뀌었으면 true
+    const r = await cloud.gh("GET", "/contents/lan.json", {headers: {Accept: "application/vnd.github.raw"}});
+    if(!r.ok) return false;
+    const v = await r.json(), same = JSON.stringify(v) === JSON.stringify(this.info);
+    this.info = v; keep("pb_lan", v); return !same;
+  },
+  async call(head, body = new Uint8Array(), ms = LAN_WAIT, signal){
+    const key = await crypto.subtle.importKey("raw", Uint8Array.from(this.info.key.match(/../g), x => parseInt(x, 16)), "AES-GCM", false, ["encrypt", "decrypt"]);
+    const h = new TextEncoder().encode(JSON.stringify({...head, t: Date.now()})), p = new Uint8Array(4 + h.length + body.length), iv = crypto.getRandomValues(new Uint8Array(12));
+    new DataView(p.buffer).setUint32(0, h.length, true); p.set(h, 4); p.set(body, 4 + h.length);
+    const r = await fetch(`http://${this.info.host}:${this.info.port}/`, {method: "POST", cache: "no-store", body: new Blob([iv, await crypto.subtle.encrypt({name: "AES-GCM", iv}, key, p)]),
+      signal: AbortSignal.any([AbortSignal.timeout(ms), ...(signal ? [signal] : [])])});
+    if(!r.ok) throw new Error("PC 응답 " + r.status);
+    const b = new Uint8Array(await r.arrayBuffer()), q = new Uint8Array(await crypto.subtle.decrypt({name: "AES-GCM", iv: b.subarray(0, 12)}, key, b.subarray(12)));
+    const n = new DataView(q.buffer).getUint32(0, true);
+    return {...JSON.parse(new TextDecoder().decode(q.subarray(4, 4 + n))), body: q.subarray(4 + n)};
+  },
+  // PC 와 이어 본다. ask: 허용 창을 띄워도 되는지 (사용자가 '켜기'를 눌렀을 때만)
+  open(ask){
+    if(this.on) return Promise.resolve(true);
+    return this.trying ||= this.find(ask).catch(() => false).finally(() => { this.trying = null; this.at = Date.now(); });
+  },
+  async find(ask){
+    const st = await this.state();
+    if(st === "denied" || st === "prompt" && !ask || navigator.connection?.type === "cellular") return false;
+    if(!this.info) await this.load();
+    for(let n = 0; n < 3 && this.info; n++){
+      let j;
+      try{ j = await this.call({do: "data", since: null, sha: cloud.sha}, undefined, ask ? 60000 : LAN_WAIT); }
+      catch(e){ if(await this.load()) continue; return false; } // PC 주소가 바뀌었으면 새 주소로 다시
+      if(j.stale){ if(n) await sleep(1000); cloud.etag = null; if(await cloud.fetch()) cloud.ready = true; continue; } // 이 폰이 본 것이 더 새것일 수 있음: 저장소를 다시 보고 견준다
+      this.on = true; cloud.ready = false; this.first = j; this.stop = new AbortController(); cloud.wake?.();
+      return true;
+    }
+    return false;
+  },
+  lost(){ if(!this.on) return; this.on = false; this.at = 0; this.stop.abort(); this.sent.clear(); cloud.etag = null; cloud.wake?.(); },
+  check(){ return this.on ? this.call({do: "ping"}).catch(() => this.lost()) : this.open(); },
+  own(d){ return applyOps(d, this.ops); },
+  trim(marks){ const n = this.ops.length; this.ops = this.ops.filter(o => !((marks?.[o.by] || 0) >= o.n)); if(this.ops.length !== n) keep("pb_lanops", this.ops); },
+  async next(){
+    let j = this.first; this.first = null;
+    try{ j ||= await this.call({do: "data", since: this.since}, undefined, LAN_POLL, this.stop.signal); }
+    catch{ this.lost(); return null; }
+    this.since = j.since; this.trim(j.up);
+    if(!j.data) return null;
+    const v = this.own(j.data); keep("pb_view", JSON.stringify(v).length < 1.5e6 ? v : null); // 다음에 열 때 바로 보여 줄 모습
+    return v;
+  },
+  put(path, buf, name){
+    if(!this.sent.has(path)){
+      const p = this.call({do: "put", path, name}, buf, 5000 + buf.length / 100).then(() => {});
+      this.sent.set(path, p); p.catch(() => this.sent.delete(path));
+    }
+    return this.sent.get(path);
+  },
+  async send(ops, paths){
+    const all = ops.flatMap(o => o.card?.files || []), name = p => all.find(f => f.startsWith(p.slice(6)))?.slice(33);
+    await pool(paths, 3, p => this.put(p, cloud.up.get(p), name(p)));
+    if(!(await this.call({do: "ops", ops, paths: paths.map(p => [p, name(p)])}, undefined, 8000)).ok) throw new Error("PC 에 빠진 것이 있음");
+    this.ops.push(...ops); keep("pb_lanops", this.ops);
+    for(const p of paths) this.sent.delete(p);
+  },
+  async img(name){ const j = await this.call({do: "img", name}, undefined, 30000); return new Blob([j.body], {type: MIME_OF[name.split(".")[1]]}); },
+  async hint(){
+    if(await this.state() !== "prompt" || !this.info && !await this.load()) return;
+    toast("PC 로 바로 보내면 훨씬 빨라요. [켜기]를 누르고 나오는 창에서 '허용'을 눌러 주세요", "켜기", () => this.turnOn(), 20000);
+  },
+  async turnOn(){
+    const ok = await this.open(true);
+    toast(ok ? "PC 와 바로 이어졌어요" : await this.state() === "denied" ? "허용되지 않았어요. 크롬의 사이트 설정에서 '로컬 네트워크'를 허용으로 바꿔 주세요" : "PC 를 찾지 못했어요. PC 프로그램이 켜져 있고 같은 와이파이인지 확인해 주세요", null, null, 6000);
+  },
+};
+
 const cloud = {
+  via: "", wake: null, view: null, // via: 마지막으로 보낸 길
   repo: load("pb_repo", ""), token: load("pb_token", ""),
   remote: null, sha: null, etag: null, oldShas: new Set(), imgCache: new Map(),
   up: new Map(), headP: null, // up: 아직 안 올린 사진·파일 (저장소 경로, 내용)
@@ -326,7 +417,8 @@ const cloud = {
     if(this.oldShas.has(j.sha)) return false; // 방금 덮어쓴 옛 내용이 늦게 보이는 경우
     const text = j.encoding === "base64" ? b64ToText(j.content)
       : await (await this.gh("GET", "/git/blobs/" + j.sha, {headers: {Accept: "application/vnd.github.raw"}})).text();
-    this.remote = JSON.parse(text); this.sha = j.sha; this.etag = r.headers.get("ETag");
+    this.remote = JSON.parse(text); this.sha = j.sha; this.etag = r.headers.get("ETag"); lan.trim(this.remote.marks);
+    this.view = null; localStorage.removeItem("pb_view");
     this.snap();
     return true;
   },
@@ -337,7 +429,7 @@ const cloud = {
   },
   async restore(){
     const s = load("pb_snap", null);
-    if(s && s.repo === this.repo && s.remote?.tabs){ this.remote = s.remote; this.sha = s.sha; this.etag = s.etag; this.ready = true; }
+    if(s && s.repo === this.repo && s.remote?.tabs){ this.remote = s.remote; this.sha = s.sha; this.etag = s.etag; this.view = load("pb_view", null); this.ready = true; }
     // 다 못 올리고 앱이 닫혔던 사진·파일을 이어서 올린다. 어느 칸에도 안 쓰이는 것은 버린다
     const c = await caches.open(UP_CACHE), need = JSON.stringify(outbox);
     for(const r of await c.keys()){
@@ -356,6 +448,7 @@ const cloud = {
   },
   async release(paths){
     for(const p of paths) this.up.delete(p);
+    document.querySelectorAll(".wait").forEach(e => e.classList.toggle("wait", this.up.has(e.dataset.up)));
     const c = await caches.open(UP_CACHE);
     await Promise.all(paths.map(p => c.delete("up/" + p)));
   },
@@ -403,6 +496,17 @@ const cloud = {
     throw new Error("다른 기기와 동시에 고치는 중이라 다시 시도할게요");
   },
   async send(ops){
+    if(lan.trying) await lan.trying;
+    if(lan.on){
+      const need = JSON.stringify(ops), mine = [...this.up.keys()].filter(p => need.includes(p.split("/")[1]));
+      try{ await lan.send(ops, mine); this.via = "pc"; await this.release(mine); return; }
+      catch{ lan.lost(); } // 와이파이를 벗어났거나 PC 가 꺼짐: 저장소로 보낸다
+    }
+    this.via = "net";
+    await this.sendNet([...lan.ops, ...ops]);
+    lan.ops = []; keep("pb_lanops", lan.ops);
+  },
+  async sendNet(ops){
     const paths = [...this.up.keys()];
     if(paths.length){
       try{ await this.sendAll(ops, paths); await this.release(paths); return; }
@@ -436,17 +540,13 @@ const cloud = {
     const out = [], items = new Map();
     await pool(files, 3, async (f, i) => {
       try{
-        if(isImg(f)){
-          const b = await normalize(f), buf = new Uint8Array(await b.arrayBuffer());
-          const name = await hashOf(buf) + "." + (IMG_EXT[b.type] || "jpg");
-          items.set("images/" + name, buf); this.imgCache.set(name, URL.createObjectURL(b));
-          out[i] = {img: "img:" + name};
-        } else {
-          if(f.size > MAX_FILE) throw new Error(`${Math.round(MAX_FILE / 1048576)}MB 보다 큰 파일은 올릴 수 없어요`);
-          const buf = new Uint8Array(await f.arrayBuffer()), h = await hashOf(buf);
-          items.set("files/" + h, buf);
-          out[i] = {file: h + "/" + safeName(f.name)};
-        }
+        if(f.size > MAX_FILE) throw new Error(`${Math.round(MAX_FILE / 1048576)}MB 보다 큰 파일은 올릴 수 없어요`);
+        const buf = new Uint8Array(await f.arrayBuffer()), h = await hashOf(buf), type = imgType(f);
+        const name = type ? h + "." + IMG_EXT[type] : safeName(f.name), path = type ? "images/" + name : "files/" + h;
+        items.set(path, buf);
+        if(type) this.imgCache.set(name, URL.createObjectURL(new Blob([buf], {type})));
+        out[i] = type ? {img: "img:" + name} : {file: h + "/" + name};
+        if(lan.on) lan.put(path, buf, name).catch(() => {}); // 나머지를 읽는 동안 먼저 보내기 시작한다. 실패하면 보낼 때 다시 한다
       }catch(e){ out[i] = {error: `${f.name}: ${e.message}`}; }
     });
     return {out, items};
@@ -474,23 +574,27 @@ const cloud = {
   },
   imgSrc(name, img){
     if(this.imgCache.has(name)) return this.imgCache.get(name);
-    this.gh("GET", "/contents/images/" + name, {headers: {Accept: "application/vnd.github.raw"}})
-      .then(r => r.ok ? r.blob() : null).then(b => { if(!b) return; const u = URL.createObjectURL(b); this.imgCache.set(name, u); if(img) img.src = u; })
+    const net = () => this.gh("GET", "/contents/images/" + name, {headers: {Accept: "application/vnd.github.raw"}}).then(r => r.ok ? r.blob() : null);
+    (lan.on ? lan.img(name).catch(net) : net()).then(b => { if(!b) return; const u = URL.createObjectURL(b); this.imgCache.set(name, u); if(img) img.src = u; })
       .catch(() => {});
     return "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
   },
   async next(){
-    if(this.ready){ this.ready = false; return clone(this.remote); }
     for(;;){
-      if(await this.fetch()) return clone(this.remote);
-      await sleep(document.hidden ? 30000 : 4000);
+      if(lan.on){ const d = await lan.next(); if(d) return d; continue; }
+      if(this.ready){ this.ready = false; return lan.own(clone(this.view || this.remote)); }
+      if(!document.hidden && Date.now() - lan.at > LAN_AGAIN) lan.open();
+      if(await this.fetch()) return lan.own(clone(this.remote));
+      await Promise.race([sleep(document.hidden ? 30000 : 4000), new Promise(r => this.wake = r)]);
     }
   },
 };
 const IMG_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/bmp": "bmp"};
 const MIME_OF = Object.fromEntries(Object.entries(IMG_EXT).map(([m, x]) => [x, m]));
 const UP_CACHE = "pb-up", FAST_MAX = 8 * 1048576; // 한 요청에 담는 크기. 20MB 는 10초쯤 걸려서 큰 파일은 따로 올린다
-const isImg = f => f.type.startsWith("image/") || IMG_RE.test(f.name || "");
+// 사진은 줄이거나 바꾸지 않고 원본 그대로 둔다. 화면에 못 그리는 형식(HEIC 등)은 파일로 넣는다
+const imgType = f => IMG_EXT[f.type] ? f.type : /^(image\/jpg|application\/octet-stream)?$/.test(f.type) ? MIME_OF[(f.name || "").split(".").pop().toLowerCase().replace("jpeg", "jpg")] : undefined;
+const isImg = f => !!imgType(f);
 async function hashOf(buf){ return [...new Uint8Array(await crypto.subtle.digest("SHA-256", buf))].map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32); }
 // 목록을 n 개씩 동시에 처리하고, 결과는 원래 순서대로 돌려준다
 async function pool(list, n, fn){
@@ -520,7 +624,7 @@ function op(o, delay = 0){
   if(o.op === "card_put"){
     for(let i = outbox.length - 1; i >= inFlight; i--){
       const p = outbox[i];
-      if(p.op === "card_put" && p.card.id === o.card.id){ p.card = {...p.card, ...o.card}; keep("pb_outbox", outbox); return schedule(delay); }
+      if(p.op === "card_put" && p.card.id === o.card.id && !p.n){ p.card = {...p.card, ...o.card}; keep("pb_outbox", outbox); return schedule(delay); }
     }
   }
   outbox.push(o); keep("pb_outbox", outbox); schedule(delay);
@@ -532,6 +636,7 @@ function schedule(delay){
 async function flush(){
   if(inFlight || !outbox.length) return;
   inFlight = outbox.length;
+  if(!IS_PC){ for(const o of outbox) if(!o.n){ o.by = ME; o.n = seq = Math.max(Date.now(), seq + 1); } keep("pb_outbox", outbox); }
   try{
     await store.send(outbox.slice(0, inFlight));
     outbox.splice(0, inFlight); keep("pb_outbox", outbox); backoff = 1000;
@@ -558,7 +663,7 @@ async function poll(){
         render();
         if(firstLoad) tabsEl.querySelector(".tab.active")?.scrollIntoView({inline: "nearest", block: "nearest"});
         if(firstLoad && outbox.length) flush();
-        if(firstLoad && !IS_PC) takeShared();
+        if(firstLoad && !IS_PC){ takeShared(); setTimeout(() => lan.hint().catch(() => {}), 1500); }
       }
       if(!outbox.length) setStatus("저장됨");
     }catch(e){
@@ -650,7 +755,7 @@ function updateCard(e, c, i){
   const fz = e.querySelector(".filezone"), fkey = (c.files || []).join("|");
   if(fz.dataset.k !== fkey){
     fz.dataset.k = fkey;
-    fz.replaceChildren(...(c.files || []).map(f => el("div", {class: "fchip", title: IS_PC ? "복사하면 이 파일도 같이 들어가요" : "PC 에서 [복사]할 때 같이 들어가요"},
+    fz.replaceChildren(...(c.files || []).map(f => el("div", {class: "fchip" + (cloud.up.has("files/" + f.slice(0, 32)) ? " wait" : ""), "data-up": "files/" + f.slice(0, 32), title: IS_PC ? "복사하면 이 파일도 같이 들어가요" : "PC 에서 [복사]할 때 같이 들어가요"},
       el("span", {}, "파일: " + f.slice(33)),
       el("button", {title: "파일 빼기", onclick: () => removeFile(e.dataset.id, f)}, "×"))));
   }
@@ -662,7 +767,7 @@ function updateCard(e, c, i){
       const name = im.replace(/^img:/, "");
       const img = el("img", {loading: "lazy", alt: "", onerror: () => retryImg(img), onclick: () => { const all = [...e.querySelectorAll(".imgzone img")]; view(all.map(x => x.src), all.indexOf(img)); }});
       img.src = store.imgSrc(name, img);
-      return el("div", {class: "im"}, img,
+      return el("div", {class: "im" + (cloud.up.has("images/" + name) ? " wait" : ""), "data-up": "images/" + name}, img,
         IS_PC ? el("button", {class: "ib cp", title: "이 이미지만 복사", onclick: ev => copyImage(img.src, ev.currentTarget)}, "복사") : null,
         el("button", {class: "ib del", title: "이미지 빼기", onclick: () => removeImage(e.dataset.id, im)}, "×"));
     }),
@@ -751,7 +856,7 @@ async function copyCard(id, btn){
     if(IS_PC){
       const r = await local.req("/api/copy", {text, images: c.images, paths: c.paths, files: c.files});
       flash(btn);
-      toast(r.combo ? `글과 파일 ${r.files}개(이미지 포함)를 복사했어요. 붙여넣을 곳에서 Ctrl+V 한 번이면 모두 들어가요 (1분 안에)`
+      toast(r.missing ? `아직 받지 못한 것 ${r.missing}개는 빠졌어요. 잠시 뒤 다시 복사해 주세요` : r.combo ? `글과 파일 ${r.files}개(이미지 포함)를 복사했어요. 붙여넣을 곳에서 Ctrl+V 한 번이면 모두 들어가요 (1분 안에)`
         : r.files ? `파일 ${r.files}개를 복사했어요` : "복사했어요");
     } else {
       await copyText(text);
@@ -782,17 +887,7 @@ async function toPng(blob){
 }
 
 // ---------- 이미지 ----------
-const OK_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"];
-const PHOTO_MAX = 1.5e6; // 폰에서 이보다 큰 사진은 긴 쪽 2560 으로 줄여 올린다
-async function normalize(f){
-  if(OK_TYPES.includes(f.type) && (IS_PC || f.size < PHOTO_MAX || f.type === "image/gif")) return f;
-  const bmp = await createImageBitmap(f); // HEIC 나 큰 사진은 JPG 로 바꾸고 줄인다
-  const k = Math.min(1, 2560 / Math.max(bmp.width, bmp.height));
-  const cv = el("canvas"); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
-  cv.getContext("2d").drawImage(bmp, 0, 0, cv.width, cv.height);
-  return new Promise(r => cv.toBlob(r, "image/jpeg", .9));
-}
-const IMG_RE = /\.(heic|heif|png|jpe?g|gif|webp|bmp)$/i;
+const IMG_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 function addImages(cardId, files){
   files = [...files].filter(isImg);
   if(!files.length) return toast("이미지 파일만 넣을 수 있어요");
@@ -819,20 +914,22 @@ async function addMedia(cardId, files){
   toast((done ? `${done}개를 넣었어요` : "넣지 못했어요") + (bad.length ? ` (${bad.length}개 실패: ${bad[0].error})` : ""));
   return done;
 }
-// 폰: 고르자마자 칸에 보여 주고, 올리기는 뒤에서 한다. 올리기 전에 앱이 닫혀도 다음에 열면 이어서 올린다
+// 폰: 고르면 칸에 흐리게 보이고, 다 보내서 PC 에서 쓸 수 있게 되면 또렷해진다. 보내기 전에 앱이 닫혀도 다음에 열면 이어서 보낸다
 async function addFast(cardId, files){
   const photos = files.filter(isImg);
   if(!cardId || !findCard(cardId)[2]) cardId = addCard({images: [], showImages: photos.length > 0});
-  cloud.warm();
+  const t0 = performance.now(); toast(`${files.length}개 보내는 중`);
+  if(!lan.on){ lan.open(); cloud.warm(); }
   const zone = cardsEl.querySelector(`[data-id="${cardId}"] .imgzone`), urls = photos.map(f => URL.createObjectURL(f));
   if(zone && photos.length){
     zone.hidden = false; findCard(cardId)[2].showImages = true;
-    zone.querySelector(":scope > :not(.im)").before(...urls.map(u => el("div", {class: "im"}, el("img", {src: u, alt: ""}))));
+    zone.querySelector(":scope > :not(.im)").before(...urls.map(u => el("div", {class: "im wait"}, el("img", {src: u, alt: ""}))));
   }
   const {out, items} = await cloud.prep(files), bad = out.filter(r => r.error);
   let lost = "";
   if(items.size) try{
-    if([...items.values()].some(b => b.length > FAST_MAX)) throw 0; // 큰 파일은 다 올린 뒤에 칸에 넣는다
+    if(lan.trying) await lan.trying;
+    if(!lan.on && [...items.values()].some(b => b.length > FAST_MAX)) throw 0; // 큰 파일은 다 올린 뒤에 칸에 넣는다
     await cloud.hold(items);
   }catch{
     let n = 0; toast(`${items.size}개 올리는 중`);
@@ -848,8 +945,12 @@ async function addFast(cardId, files){
   } else if(zone) delete zone.closest(".card").dataset.imgs; // 못 넣은 사진을 화면에서 뺀다
   renderCards();
   urls.forEach(u => URL.revokeObjectURL(u));
-  const done = images.length + fls.length;
-  toast((done ? `${done}개를 넣었어요` : "넣지 못했어요") + (lost ? ` (${lost})` : bad.length ? ` (${bad.length}개 실패: ${bad[0].error})` : ""));
+  const done = images.length + fls.length, more = lost ? ` (${lost})` : bad.length ? ` (${bad.length}개 실패: ${bad[0].error})` : "";
+  if(!done) toast("넣지 못했어요" + more);
+  else (async () => { // 정말 다 보낸 뒤에 알린다
+    while([...items.keys()].some(p => cloud.up.has(p)) || outbox.some(o => o.card?.id === cardId)) await sleep(50);
+    toast(`${done}개를 ${cloud.via === "pc" ? "PC 로 보냈어요" : "저장소에 올렸어요"} (${((performance.now() - t0) / 1000).toFixed(1)}초)` + more);
+  })();
   return {done, lost};
 }
 function removeImage(cardId, im){
@@ -939,7 +1040,7 @@ async function dropInto(cardId, dt){
 document.addEventListener("paste", async e => {
   const cd = e.clipboardData; if(!cd) return;
   const types = [...cd.types], hasText = types.includes("text/plain");
-  const imgs = [...cd.files].filter(f => f.type.startsWith("image/"));
+  const imgs = [...cd.files].filter(f => isImg(f) || !IS_PC && f.type.startsWith("image/"));
   const askPc = IS_PC && (types.includes("Files") || !hasText);  // 탐색기에서 복사한 파일·폴더
   if(!imgs.length && !askPc) return;
   if(!hasText) e.preventDefault();
@@ -1256,11 +1357,11 @@ function popMenu(anchor, items){
 }
 document.addEventListener("pointerdown", e => { if(menuEl && !menuEl.contains(e.target)) closeMenu(); }, true);
 let toastTimer;
-function toast(msg, btn, fn){
+function toast(msg, btn, fn, ms){
   $("#toastMsg").textContent = msg;
   const b = $("#toastBtn"); b.hidden = !btn; b.textContent = btn || ""; b.onclick = () => { $("#toast").classList.remove("on"); fn(); };
   $("#toast").classList.add("on");
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => $("#toast").classList.remove("on"), btn ? 6000 : 3500);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $("#toast").classList.remove("on"), ms || (btn ? 6000 : 3500));
 }
 
 // ---------- 메뉴 창 ----------
@@ -1272,6 +1373,8 @@ async function openDialog(){
   renderTrash();
   if(!IS_PC){
     $("#syncBox").replaceChildren(el("p", {}, `이 폰은 인터넷 저장소(${cloud.repo})와 연결되어 있어요. PC 가 꺼져 있어도 여기서 쓴 내용은 저장되고, PC 를 켜면 그대로 나타나요.`),
+      el("p", {}, lan.on ? "지금은 같은 와이파이의 PC 와 바로 이어져 있어요." : "지금은 인터넷 저장소를 거쳐 보내고 있어요. PC 가 켜져 있고 같은 와이파이라면 바로 보내서 더 빠르게 할 수 있어요."),
+      ...(lan.on ? [] : [el("div", {class: "row"}, el("button", {onclick: () => { $("#dlg").close(); lan.turnOn(); }}, "PC 로 바로 보내기 켜기"))]),
       el("p", {}, "브라우저 메뉴의 '홈 화면에 추가'를 누르면 앱처럼 바로 열 수 있어요."),
       el("div", {class: "row"}, el("button", {onclick: () => { if(confirm("이 폰의 연결을 끊을까요? 다시 쓰려면 QR 을 다시 찍어야 해요.")){ localStorage.removeItem("pb_token"); location.reload(); } }}, "이 폰 연결 끊기")));
     return;
@@ -1347,7 +1450,7 @@ $("#addCard").onclick = () => addCard();
 let resizeTimer;
 addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => cardsEl.querySelectorAll(".text").forEach(grow), 150); });
 addEventListener("beforeunload", e => { if(outbox.length){ flush(); e.preventDefault(); } });
-document.addEventListener("visibilitychange", () => { if(!document.hidden && !IS_PC && outbox.length) flush(); });
+document.addEventListener("visibilitychange", () => { if(document.hidden || IS_PC) return; lan.check(); if(outbox.length) flush(); });
 
 // 폰: QR 로 받은 연결 정보(#r=저장소&t=토큰)를 이 폰에만 보관하고 주소창에서 지운다
 if(!IS_PC){
@@ -1386,13 +1489,13 @@ async function takeShared(){
       if(r.lost) throw new Error(r.lost);
       for(const k of it.files) await c.delete(k);
       await c.delete(req);
-      if(r.done || !fs.length) toast("공유함에 넣었어요" + (r.done ? ` (${r.done}개)` : ""));
+      if(!fs.length) toast("공유함에 넣었어요");
     }catch(e){ toast("공유받은 것을 넣지 못했어요. 인터넷이 되면 앱을 다시 열어 주세요 (" + e.message + ")"); }
   }
 }
 if(!IS_PC && !cloud.token) $("#setup").classList.add("on");
 else if(IS_PC) poll();
-else cloud.restore().catch(() => {}).finally(poll);
+else cloud.restore().catch(() => {}).finally(() => { lan.open(); poll(); });
 </script>
 </body>
 </html>
