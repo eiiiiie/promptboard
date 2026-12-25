@@ -585,6 +585,7 @@ const cloud = {
       if(this.ready){ this.ready = false; return lan.own(clone(this.view || this.remote)); }
       if(!document.hidden && Date.now() - lan.at > LAN_AGAIN) lan.open();
       if(await this.fetch()) return lan.own(clone(this.remote));
+      if(lan.on) continue; // 저장소를 보는 사이에 PC 와 이어짐
       await Promise.race([sleep(document.hidden ? 30000 : 4000), new Promise(r => this.wake = r)]);
     }
   },
@@ -668,7 +669,7 @@ async function poll(){
       if(!outbox.length) setStatus("저장됨");
     }catch(e){
       setStatus((data ? "연결 안 됨. 다시 연결하는 중" : IS_PC ? "PC 프로그램에 연결하지 못했어요" : "저장소에 연결하지 못했어요") + (e.message ? " (" + e.message + ")" : ""), true);
-      await sleep(IS_PC ? 3000 : 8000);
+      if(!lan.on) await Promise.race([sleep(IS_PC ? 3000 : 8000), new Promise(r => cloud.wake = r)]); // 인터넷이 끊겨도 PC 와 이어지면 바로 이어 간다
     }
   }
 }
