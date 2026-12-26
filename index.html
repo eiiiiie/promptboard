@@ -87,6 +87,8 @@ main{max-width:1100px;margin:0 auto;padding:24px 38px 120px}
 .fchip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fchip button{border:0;background:none;color:var(--sub);cursor:pointer;font-size:15px;padding:0 6px}
 .wait{opacity:.45} /* 아직 보내는 중 */
+#lanBar{display:flex;gap:8px;align-items:center;margin-bottom:12px;padding:8px 10px;border:1px solid var(--red);background:#fffdf7;font-size:13px}
+#lanBar span{flex:1}#lanBar button{flex:none}
 .im{position:relative;height:110px;border:1px solid var(--card-line);background:#fff}
 .im img{height:100%;display:block;cursor:zoom-in;min-width:60px}
 .im .ib{position:absolute;top:4px;display:none;padding:0 6px;font-size:12px;background:rgba(40,32,24,.75);color:#fff;border:none}
@@ -112,7 +114,9 @@ main{max-width:1100px;margin:0 auto;padding:24px 38px 120px}
 #viewer .vnav{position:absolute;top:50%;transform:translateY(-50%);width:64px;height:110px;font-size:46px;line-height:1;border:none;background:rgba(0,0,0,.35);color:#fff;cursor:pointer}
 #viewer .vnav:hover{background:rgba(0,0,0,.6)}
 #vprev{left:10px}#vnext{right:10px}
-#vcount{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);color:#fff;font-size:14px;background:rgba(0,0,0,.4);padding:2px 10px}
+#vbar{position:absolute;bottom:18px;left:50%;transform:translateX(-50%);display:flex;gap:10px;align-items:center;white-space:nowrap}
+#vcount{color:#fff;font-size:14px;background:rgba(0,0,0,.4);padding:2px 10px}#vcount:empty{display:none}
+#vsave{padding:8px 18px}
 #hitmark{position:absolute;pointer-events:none;overflow:hidden}
 #hitmark i{position:absolute;background:rgba(255,200,40,.45);box-shadow:inset 0 0 0 2px #e0a400}
 #drop{position:fixed;inset:0;z-index:70;border:4px dashed var(--red);background:rgba(243,233,213,.6);display:none;pointer-events:none;align-items:center;justify-content:center;font-size:20px;color:var(--red)}
@@ -178,13 +182,14 @@ dialog::backdrop{background:rgba(40,30,10,.35)}
   </div>
 </div>
 <main>
+  <div id="lanBar" hidden><span></span><button id="lanOn">켜기</button><button id="lanNo">닫기</button></div>
   <div id="cards"></div>
   <div id="empty" hidden>이 탭에는 칸이 없어요. 아래 '+ 새 칸'으로 만드세요.</div>
   <button id="addCard">+ 새 칸</button>
 </main>
 <input type="file" id="anyPick" multiple hidden>
 <div id="toast"><span id="toastMsg"></span><button id="toastBtn" hidden></button></div>
-<div id="viewer"><img alt=""><button class="vnav" id="vprev" title="이전 이미지 (왼쪽 화살표)">‹</button><button class="vnav" id="vnext" title="다음 이미지 (오른쪽 화살표)">›</button><span id="vcount"></span></div>
+<div id="viewer"><img alt=""><button class="vnav" id="vprev" title="이전 이미지 (왼쪽 화살표)">‹</button><button class="vnav" id="vnext" title="다음 이미지 (오른쪽 화살표)">›</button><div id="vbar"><span id="vcount"></span><button id="vsave">저장</button></div></div>
 <div id="drop">여기에 놓으면 새 칸에 들어가요</div>
 <div id="setup">
   <h1>프롬프트 보드</h1>
@@ -305,9 +310,11 @@ const local = {
     }
     return out;
   },
-  imgSrc(name){ return "/img/" + name; },
+  async img(name){ const r = await fetch("/img/" + name); if(!r.ok) throw new Error("아직 받지 못했어요"); return r.blob(); },
   async next(){ // 바뀐 내용이 생길 때까지 기다린다
-    const j = await this.req("/api/data?since=" + rev);
+    const ctl = this.ctl = new AbortController();
+    const j = await fetch("/api/data?since=" + rev, {headers: {"X-PB": "1"}, signal: ctl.signal}).then(r => { if(!r.ok) throw new Error(r.status); return r.json(); })
+      .catch(e => { if(ctl.signal.aborted) return {}; throw e; });
     if(!j.data) return null;
     rev = j.rev; return j.data;
   },
@@ -316,11 +323,11 @@ const local = {
 // ---------- 같은 와이파이의 PC 로 바로 보내는 길 ----------
 // GitHub 를 거치지 않고 PC 프로그램과 바로 주고받는다. 주소와 열쇠는 비공개 저장소의 lan.json 에 있고, 오가는 내용은 모두 그 열쇠로 잠근다.
 // 크롬의 '로컬 네트워크 접근' 허용이 있어야 한다. 안 되면(다른 와이파이, 꺼진 PC, 다른 브라우저) 저장소를 거쳐 보낸다.
-const LAN_WAIT = 2500, LAN_AGAIN = 20000, LAN_POLL = 30000; // 답을 기다리는 시간, 다시 찾아보는 간격, 바뀔 때까지 기다리는 시간
+const LAN_WAIT = 2500, LAN_AGAIN = 20000, LAN_POLL = 30000, LAN_SOON = 1200; // 답을 기다리는 시간, 다시 찾아보는 간격, 바뀔 때까지 기다리는 시간, 보내기 전에 기다려 주는 시간
 const lan = {
   info: load("pb_lan", null), on: false, trying: null, at: 0, since: null, first: null, stop: null, sent: new Map(),
   ops: load("pb_lanops", []), // PC 가 받았지만 저장소에는 아직 안 올라간 내 변경. 와이파이를 벗어나면 이것까지 얹어서 보여 주고 보낸다
-  async state(){ for(const name of ["local-network", "local-network-access"]) try{ return (await navigator.permissions.query({name})).state; }catch{} return "denied"; },
+  async state(){ for(const name of ["local-network", "local-network-access"]) try{ return (await navigator.permissions.query({name})).state; }catch{} return "none"; }, // none: 이 기능이 없는 브라우저
   async load(){ // 주소가 바뀌었으면 true
     const r = await cloud.gh("GET", "/contents/lan.json", {headers: {Accept: "application/vnd.github.raw"}});
     if(!r.ok) return false;
@@ -345,7 +352,7 @@ const lan = {
   },
   async find(ask){
     const st = await this.state();
-    if(st === "denied" || st === "prompt" && !ask || navigator.connection?.type === "cellular") return false;
+    if(st === "denied" || st === "none" || st === "prompt" && !ask || navigator.connection?.type === "cellular") return false;
     if(!this.info) await this.load();
     for(let n = 0; n < 3 && this.info; n++){
       let j;
@@ -357,6 +364,7 @@ const lan = {
     }
     return false;
   },
+  soon(){ return this.trying && Promise.race([this.trying, sleep(LAN_SOON)]); }, // PC 를 찾는 중이면 잠깐만 기다린다. 못 찾으면 저장소로 바로 보낸다
   lost(){ if(!this.on) return; this.on = false; this.at = 0; this.stop.abort(); this.sent.clear(); cloud.etag = null; cloud.wake?.(); },
   check(){ return this.on ? this.call({do: "ping"}).catch(() => this.lost()) : this.open(); },
   own(d){ return applyOps(d, this.ops); },
@@ -386,11 +394,14 @@ const lan = {
   },
   async img(name){ const j = await this.call({do: "img", name}, undefined, 30000); return new Blob([j.body], {type: MIME_OF[name.split(".")[1]]}); },
   async hint(){
-    if(await this.state() !== "prompt" || !this.info && !await this.load()) return;
-    toast("PC 로 바로 보내면 훨씬 빨라요. [켜기]를 누르고 나오는 창에서 '허용'을 눌러 주세요", "켜기", () => this.turnOn(), 20000);
+    const st = await this.state(), bar = $("#lanBar");
+    bar.hidden = this.on || st === "granted" || st === "none" || bar.dataset.no === "1" || !this.info && !await this.load().then(() => this.info, () => null);
+    bar.querySelector("span").textContent = st === "denied" ? "사진을 인터넷으로 돌아서 보내고 있어요. 크롬의 사이트 설정에서 '로컬 네트워크'를 허용하면 PC 로 바로 가요."
+      : "사진을 인터넷으로 돌아서 보내고 있어요. [켜기]를 누르고 '허용'을 고르면 PC 로 바로 가서 훨씬 빨라요.";
+    $("#lanOn").hidden = st === "denied";
   },
   async turnOn(){
-    const ok = await this.open(true);
+    const ok = await this.open(true); this.hint();
     toast(ok ? "PC 와 바로 이어졌어요" : await this.state() === "denied" ? "허용되지 않았어요. 크롬의 사이트 설정에서 '로컬 네트워크'를 허용으로 바꿔 주세요" : "PC 를 찾지 못했어요. PC 프로그램이 켜져 있고 같은 와이파이인지 확인해 주세요", null, null, 6000);
   },
 };
@@ -437,7 +448,7 @@ const cloud = {
       if(!need.includes(name)){ await c.delete(r); continue; }
       const b = await (await c.match(r)).blob();
       this.up.set(path, new Uint8Array(await b.arrayBuffer()));
-      if(path.startsWith("images/")) this.imgCache.set(name, URL.createObjectURL(b));
+      if(path.startsWith("images/")) this.imgCache.set(name, Promise.resolve(b));
     }
   },
   // 올릴 것을 폰에 먼저 보관한다. 실제로 올리는 일은 send 가 글과 함께 한 번에 한다
@@ -496,7 +507,7 @@ const cloud = {
     throw new Error("다른 기기와 동시에 고치는 중이라 다시 시도할게요");
   },
   async send(ops){
-    if(lan.trying) await lan.trying;
+    await lan.soon();
     if(lan.on){
       const need = JSON.stringify(ops), mine = [...this.up.keys()].filter(p => need.includes(p.split("/")[1]));
       try{ await lan.send(ops, mine); this.via = "pc"; await this.release(mine); return; }
@@ -544,7 +555,7 @@ const cloud = {
         const buf = new Uint8Array(await f.arrayBuffer()), h = await hashOf(buf), type = imgType(f);
         const name = type ? h + "." + IMG_EXT[type] : safeName(f.name), path = type ? "images/" + name : "files/" + h;
         items.set(path, buf);
-        if(type) this.imgCache.set(name, URL.createObjectURL(new Blob([buf], {type})));
+        if(type) this.imgCache.set(name, Promise.resolve(new Blob([buf], {type})));
         out[i] = type ? {img: "img:" + name} : {file: h + "/" + name};
         if(lan.on) lan.put(path, buf, name).catch(() => {}); // 나머지를 읽는 동안 먼저 보내기 시작한다. 실패하면 보낼 때 다시 한다
       }catch(e){ out[i] = {error: `${f.name}: ${e.message}`}; }
@@ -572,12 +583,24 @@ const cloud = {
     }
     throw new Error("저장소가 바빠서 올리지 못했어요. 다시 해 주세요");
   },
-  imgSrc(name, img){
-    if(this.imgCache.has(name)) return this.imgCache.get(name);
-    const net = () => this.gh("GET", "/contents/images/" + name, {headers: {Accept: "application/vnd.github.raw"}}).then(r => r.ok ? r.blob() : null);
-    (lan.on ? lan.img(name).catch(net) : net()).then(b => { if(!b) return; const u = URL.createObjectURL(b); this.imgCache.set(name, u); if(img) img.src = u; })
-      .catch(() => {});
-    return "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
+  // 이미지 원본. 한 번 받은 것은 폰에 두고 다시 받지 않는다
+  img(name){
+    if(!this.imgCache.has(name)){
+      const p = this.getImg(name); this.imgCache.set(name, p); p.catch(() => this.imgCache.delete(name));
+    }
+    return this.imgCache.get(name);
+  },
+  async getImg(name){
+    const c = await caches.open(IMG_CACHE), hit = await c.match("img/" + name);
+    if(hit) return hit.blob();
+    let b = lan.on && await lan.img(name).catch(() => null);
+    if(!b){
+      const r = await this.gh("GET", "/contents/images/" + name, {headers: {Accept: "application/vnd.github.raw"}});
+      if(!r.ok) throw new Error("이미지를 받지 못했어요 (" + r.status + ")");
+      b = new Blob([await r.arrayBuffer()], {type: MIME_OF[name.split(".")[1]]}); // 저장소는 종류를 알려 주지 않는다. 안 붙이면 내려받았을 때 폰이 사진으로 알아보지 못한다
+    }
+    c.put("img/" + name, new Response(b)).catch(() => {});
+    return b;
   },
   async next(){
     for(;;){
@@ -592,6 +615,7 @@ const cloud = {
 };
 const IMG_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/bmp": "bmp"};
 const MIME_OF = Object.fromEntries(Object.entries(IMG_EXT).map(([m, x]) => [x, m]));
+const IMG_CACHE = "pb-img"; // 폰이 한 번 받은 이미지 원본
 const UP_CACHE = "pb-up", FAST_MAX = 8 * 1048576; // 한 요청에 담는 크기. 20MB 는 10초쯤 걸려서 큰 파일은 따로 올린다
 // 사진은 줄이거나 바꾸지 않고 원본 그대로 둔다. 화면에 못 그리는 형식(HEIC 등)은 파일로 넣는다
 const imgType = f => IMG_EXT[f.type] ? f.type : /^(image\/jpg|application\/octet-stream)?$/.test(f.type) ? MIME_OF[(f.name || "").split(".").pop().toLowerCase().replace("jpeg", "jpg")] : undefined;
@@ -665,6 +689,7 @@ async function poll(){
         if(firstLoad) tabsEl.querySelector(".tab.active")?.scrollIntoView({inline: "nearest", block: "nearest"});
         if(firstLoad && outbox.length) flush();
         if(firstLoad && !IS_PC){ takeShared(); setTimeout(() => lan.hint().catch(() => {}), 1500); }
+        if(firstLoad && !IS_PC) setTimeout(() => tidyPics().catch(() => {}), 8000);
       }
       if(!outbox.length) setStatus("저장됨");
     }catch(e){
@@ -766,10 +791,12 @@ function updateCard(e, c, i){
     e.dataset.imgs = key;
     e.querySelector(".imgzone").replaceChildren(...(c.images || []).map(im => {
       const name = im.replace(/^img:/, "");
-      const img = el("img", {loading: "lazy", alt: "", onerror: () => retryImg(img), onclick: () => { const all = [...e.querySelectorAll(".imgzone img")]; view(all.map(x => x.src), all.indexOf(img)); }});
-      img.src = store.imgSrc(name, img);
+      const all = () => findCard(e.dataset.id)[2].images.map(x => x.replace(/^img:/, ""));
+      const img = el("img", {loading: "lazy", alt: "", onclick: () => view(all(), all().indexOf(name)),
+        oncontextmenu: ev => { if(IS_PC) return; ev.preventDefault(); popMenu(img, [["갤러리에 저장", () => savePics([name])], ...(all().length > 1 ? [[`${all().length}장 모두 저장`, () => savePics(all())]] : [])]); }});
+      showPic(img, name);
       return el("div", {class: "im" + (cloud.up.has("images/" + name) ? " wait" : ""), "data-up": "images/" + name}, img,
-        IS_PC ? el("button", {class: "ib cp", title: "이 이미지만 복사", onclick: ev => copyImage(img.src, ev.currentTarget)}, "복사") : null,
+        IS_PC ? el("button", {class: "ib cp", title: "이 이미지만 복사", onclick: ev => copyImage(name, ev.currentTarget)}, "복사") : null,
         el("button", {class: "ib del", title: "이미지 빼기", onclick: () => removeImage(e.dataset.id, im)}, "×"));
     }),
     el("span", {class: "hint pc-only"}, "이미지·파일·폴더를 여기에 끌어다 놓거나, 이 칸을 누른 뒤 Ctrl+V"),
@@ -777,10 +804,29 @@ function updateCard(e, c, i){
       : [el("button", {onclick: () => pickImages(e.dataset.id)}, "+ 사진 넣기"), el("button", {onclick: ev => pickFiles(e.dataset.id, ev.currentTarget)}, "+ 파일 넣기")]));
   }
 }
-function retryImg(img){
-  const n = +(img.dataset.retry || 0); if(n >= 20 || !IS_PC) return;
-  img.dataset.retry = n + 1;
-  setTimeout(() => { img.src = img.src.split("?")[0] + "?r=" + (n + 1); }, 1000 + n * 500);
+const picUrls = new Map(); // 폰: 화면에 그리는 원본의 주소
+async function showPic(img, name, n = 0){ // 아직 안 온 이미지는 잠시 뒤 다시 해 본다
+  const again = () => { if(n < 20) setTimeout(() => { if(img.isConnected) showPic(img, name, n + 1); }, 1000 + n * 500); };
+  if(IS_PC){ img.onerror = again; img.src = "/img/" + name + (n ? "?r=" + n : ""); return; }
+  try{ const b = await store.img(name); if(!picUrls.has(name)) picUrls.set(name, URL.createObjectURL(b)); img.src = picUrls.get(name); }
+  catch{ again(); }
+}
+// 어느 칸에도(휴지통 포함) 없는 이미지는 이 기기에 남겨 둔 것도 지운다
+async function tidyPics(){
+  const need = JSON.stringify([data, outbox]), c = await caches.open(IMG_CACHE);
+  for(const r of await c.keys()) if(!need.includes(r.url.split("/").pop())) await c.delete(r);
+}
+// 원본을 그대로 내려받는다. 폰은 다운로드 폴더의 사진을 갤러리에도 보여 준다
+async function savePics(names){
+  try{
+    for(const [i, name] of names.entries()){
+      const url = URL.createObjectURL(await store.img(name));
+      el("a", {href: url, download: "프롬프트보드_" + name.slice(0, 8) + "." + name.split(".")[1]}).click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      if(i < names.length - 1) await sleep(500);
+    }
+    toast(IS_PC ? `이미지 ${names.length}장을 다운로드 폴더에 저장했어요` : `사진 ${names.length}장을 저장했어요. 갤러리의 다운로드 앨범에 있어요`);
+  }catch(e){ toast("저장하지 못했어요: " + e.message); }
 }
 function shown(c, key){
   const has = {showTitle: !!c.title, showImages: !!(c.images || []).length, showPaths: !!(c.paths || []).length}[key];
@@ -829,6 +875,7 @@ function cardMenu(id, anchor){
   const [, , c] = findCard(id); if(!c) return;
   popMenu(anchor, [
     ...(IS_PC ? [] : [["파일 넣기", () => pickFiles(id, anchor)]]),
+    ...((c.images || []).length ? [[`${IS_PC ? "이미지" : "갤러리에"} ${c.images.length}장 ${IS_PC ? "내려받기" : "저장"}`, () => savePics(c.images.map(x => x.replace(/^img:/, "")))]] : []),
     ["글만 복사", () => copyText(cardText(c)).then(() => toast("글을 복사했어요"), e => toast(e.message))],
     "sep", "lbl:다른 탭으로 옮기기",
     ...data.tabs.filter(t => t.id !== curTab().id).map(t => [t.name, () => moveCard(id, t.id)]),
@@ -873,9 +920,9 @@ async function copyText(t){
   ta.select(); const ok = document.execCommand("copy"); ta.remove();
   if(!ok) throw new Error("이 브라우저에서는 복사가 막혀 있어요");
 }
-async function copyImage(src, btn){
+async function copyImage(name, btn){
   try{
-    let blob = await (await fetch(src)).blob();
+    let blob = await store.img(name);
     if(blob.type !== "image/png") blob = await toPng(blob);
     await navigator.clipboard.write([new ClipboardItem({"image/png": blob})]);
     btn.textContent = "복사됨"; setTimeout(() => btn.textContent = "복사", 1200);
@@ -921,15 +968,15 @@ async function addFast(cardId, files){
   if(!cardId || !findCard(cardId)[2]) cardId = addCard({images: [], showImages: photos.length > 0});
   const t0 = performance.now(); toast(`${files.length}개 보내는 중`);
   if(!lan.on){ lan.open(); cloud.warm(); }
-  const zone = cardsEl.querySelector(`[data-id="${cardId}"] .imgzone`), urls = photos.map(f => URL.createObjectURL(f));
+  const zone = cardsEl.querySelector(`[data-id="${cardId}"] .imgzone`);
   if(zone && photos.length){
     zone.hidden = false; findCard(cardId)[2].showImages = true;
-    zone.querySelector(":scope > :not(.im)").before(...urls.map(u => el("div", {class: "im wait"}, el("img", {src: u, alt: ""}))));
+    zone.querySelector(":scope > :not(.im)").before(...photos.map(() => el("div", {class: "im wait", style: "width:60px"})));
   }
   const {out, items} = await cloud.prep(files), bad = out.filter(r => r.error);
   let lost = "";
   if(items.size) try{
-    if(lan.trying) await lan.trying;
+    await lan.soon();
     if(!lan.on && [...items.values()].some(b => b.length > FAST_MAX)) throw 0; // 큰 파일은 다 올린 뒤에 칸에 넣는다
     await cloud.hold(items);
   }catch{
@@ -945,7 +992,6 @@ async function addFast(cardId, files){
     flush();
   } else if(zone) delete zone.closest(".card").dataset.imgs; // 못 넣은 사진을 화면에서 뺀다
   renderCards();
-  urls.forEach(u => URL.revokeObjectURL(u));
   const done = images.length + fls.length, more = lost ? ` (${lost})` : bad.length ? ` (${bad.length}개 실패: ${bad[0].error})` : "";
   if(!done) toast("넣지 못했어요" + more);
   else (async () => { // 정말 다 보낸 뒤에 알린다
@@ -991,17 +1037,19 @@ function pickFiles(cardId, anchor){
     ["사진 찍기", () => pick(cardId, "image/*", true)], ["동영상 찍기", () => pick(cardId, "video/*", true)]]);
 }
 function pickImages(cardId){ pick(cardId, "image/*"); }
-const viewer = {list: [], i: 0, x: null, moved: false};
+const viewer = {list: [], i: 0, x: null, moved: false}; // list: 이미지 이름
 function view(list, i = 0){ viewer.list = list; viewer.i = Math.max(0, i); showView(); $("#viewer").classList.add("on"); }
 function showView(){
-  const n = viewer.list.length;
-  $("#viewer img").src = viewer.list[viewer.i];
+  const n = viewer.list.length, name = viewer.list[viewer.i], img = $("#viewer img");
+  img.removeAttribute("src"); showPic(img, name);
   $("#vprev").hidden = $("#vnext").hidden = n < 2;
   $("#vcount").textContent = n > 1 ? `${viewer.i + 1} / ${n}` : "";
 }
 function stepView(d){ const n = viewer.list.length; if(n > 1){ viewer.i = (viewer.i + d + n) % n; showView(); } }
 $("#vprev").onclick = e => { e.stopPropagation(); stepView(-1); };
 $("#vnext").onclick = e => { e.stopPropagation(); stepView(1); };
+$("#vsave").textContent = IS_PC ? "내려받기" : "갤러리에 저장";
+$("#vsave").onclick = e => { e.stopPropagation(); savePics([viewer.list[viewer.i]]); };
 $("#viewer").onclick = () => { if(!viewer.moved) $("#viewer").classList.remove("on"); viewer.moved = false; };
 // 손가락으로 옆으로 밀어도 넘어간다
 $("#viewer").addEventListener("pointerdown", e => { viewer.x = e.clientX; viewer.moved = false; });
@@ -1444,6 +1492,8 @@ $("#quitApp").onclick = async () => {
   if(!confirm("프로그램을 완전히 끌까요? 끈 동안 폰에서 쓴 내용은 다음에 켤 때 받아와요.")) return;
   await local.req("/api/quit", {}).catch(() => {}); window.close();
 };
+$("#lanOn").onclick = () => lan.turnOn();
+$("#lanNo").onclick = () => { $("#lanBar").dataset.no = "1"; $("#lanBar").hidden = true; };
 $("#dlgClose").onclick = () => $("#dlg").close();
 $("#menuBtn").onclick = openDialog;
 $("#addTab").onclick = addTab;
@@ -1451,7 +1501,12 @@ $("#addCard").onclick = () => addCard();
 let resizeTimer;
 addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => cardsEl.querySelectorAll(".text").forEach(grow), 150); });
 addEventListener("beforeunload", e => { if(outbox.length){ flush(); e.preventDefault(); } });
-document.addEventListener("visibilitychange", () => { if(document.hidden || IS_PC) return; lan.check(); if(outbox.length) flush(); });
+document.addEventListener("visibilitychange", () => { 
+  if(document.hidden) return;
+  if(IS_PC){ local.ctl?.abort(); cloud.wake?.(); } // 브라우저가 재워 두면 연결이 끊긴다: 다시 보이는 순간 바로 새로 받는다
+  else lan.check();
+  if(outbox.length) flush();
+});
 
 // 폰: QR 로 받은 연결 정보(#r=저장소&t=토큰)를 이 폰에만 보관하고 주소창에서 지운다
 if(!IS_PC){
