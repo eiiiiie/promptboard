@@ -1502,7 +1502,7 @@ let resizeTimer;
 addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => cardsEl.querySelectorAll(".text").forEach(grow), 150); });
 addEventListener("beforeunload", e => { if(outbox.length){ flush(); e.preventDefault(); } });
 document.addEventListener("visibilitychange", () => { 
-  if(document.hidden) return;
+  if(document.hidden){ if(!IS_PC) document.activeElement?.blur(); return; } // 칸이 눌린 채 나가면 돌아올 때 키보드가 떠서 풀어 둔다
   if(IS_PC){ local.ctl?.abort(); cloud.wake?.(); } // 브라우저가 재워 두면 연결이 끊긴다: 다시 보이는 순간 바로 새로 받는다
   else lan.check();
   if(outbox.length) flush();
